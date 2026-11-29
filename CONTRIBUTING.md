@@ -60,14 +60,17 @@ platform-specific changes. On a non-Linux host with Docker:
 
 ```sh
 docker run --rm -v "$PWD":/work -w /work \
-  -e RUSTFLAGS="-D warnings" rust:1-bookworm \
+  -e RUSTFLAGS="-D warnings" -e CARGO_TARGET_DIR=/tmp/target \
+  rust:1-bookworm \
   bash -lc 'apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config libwayland-dev libxkbcommon-dev \
     libx11-dev libxcb1-dev && \
     cargo clippy --workspace --all-targets -- -D warnings'
 ```
 
-If Docker is unavailable, rely on the Linux CI job.
+`CARGO_TARGET_DIR` keeps build output inside the container, so the bind mount
+leaves no root-owned files in the host `target/`. The trade-off is a cold build
+on every run. If Docker is unavailable, rely on the Linux CI job.
 
 ## 4. Test
 
