@@ -21,8 +21,7 @@ fuzz_target!(|data: &[u8]| {
 
     let compressed = bundle.serialize_compressed();
     assert_eq!(
-        pwb_web::compress::decompress_bundle(&compressed)
-            .expect("compressed bundle must decode"),
+        pwb_web::compress::decompress_bundle(&compressed).expect("compressed bundle must decode"),
         bundle
     );
 });
