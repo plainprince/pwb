@@ -31,7 +31,6 @@ winit = "0.30"
 softbuffer = "0.4"
 ab_glyph = "0.2"
 rquickjs = "0.12"
-toml = "0.8"
 # Wayland-first clipboard on Linux (`wayland-data-control`), falling back to
 # X11. Keeping one handle alive also lets clipboard managers read the contents.
 arboard = { version = "3.6", features = ["wayland-data-control"] }

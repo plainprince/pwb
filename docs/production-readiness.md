@@ -521,7 +521,7 @@ Production gaps:
   nodes, focus, pending actions), so one page cannot leave globals or handlers
   that affect the next. Devtools are re-mounted and their script re-run in the
   fresh context. JS still runs in script mode: ESM is not executed.
-- *(Fixed)* The window has tabs, per-tab history, bookmarks, an editable address bar, and reload/back/forward; the remaining gap is downloads.
+- *(Fixed)* The window has tabs, per-tab history, bookmarks, an editable address bar, reload/back/forward, and downloads (2026-12-06): a click or address-bar target that names a file PlainWeb cannot render is saved to `$PWB_DOWNLOADS` / `~/Downloads` / `~/.pwb/downloads` without leaving the page, and `Ctrl/Cmd+S` saves the page as `<title>.pwb` plus its images.
 - *(Fixed)* `SystemDomain::Network` renders the live address/peer/service page and `Help` renders the system-domain index with namespace and credit rules.
 - *(Partial 2026-10-31)* Artifact decode failures (including an invalid author
   signature) now render a native error page with the reason. Page-script and
@@ -533,8 +533,9 @@ Production gaps:
 - *(Fixed)* `compress_bundle` emits a zlib-compressed `PWBZ` container with a
   BLAKE3 integrity digest; `Bundle::deserialize` inflates both compressed and
   legacy uncompressed bundles, with a 64 MiB bound.
-- `bundle.toml` is never read by any crate (one exists in
-  `webpages/devtools/`).
+- *(Removed 2026-12-06)* The unused `webpages/devtools/bundle.toml` manifest
+  was deleted; no crate ever read it, and bundles take their title from the
+  page and their assets from the site directory.
 - *(Fixed 2026-10-31)* Bundles carry an optional Ed25519 author signature over
   the canonical bytes (domain-separated `PWB-AUTHOR-V1`), and
   `Bundle::deserialize` rejects a named author with a missing or invalid
@@ -699,13 +700,15 @@ Not closed by this pass, and not to be mistaken for done:
   trustworthy publication-time protocol; local heuristics would be gameable.
 - True ESM execution (module objects, live bindings, dynamic import) is still
   not supported; the bundler rewrites the documented script-mode subset and
-  rejects the rest loudly. Browser downloads and consistent in-UI error
-  surfacing remain separate features. Per-page JS/dom isolation is closed
-  (2026-10-31) and the ESM rewrite is closed (2026-11-22).
-- `bundle.toml`, a CI coverage threshold, distributed tracing, and the
-  remaining async `unwrap`/`expect` cleanup remain engineering work outside
-  this pass. Bundle author signatures are closed (2026-10-31) and the
-  site-directory fuzz target is closed (2026-11-22).
+  rejects the rest loudly. Consistent in-UI script/handler error surfacing
+  remains a separate feature. Per-page JS/dom isolation is closed (2026-10-31),
+  the ESM rewrite is closed (2026-11-22), and browser downloads are closed
+  (2026-12-06).
+- A CI coverage threshold, distributed tracing, and the remaining async
+  `unwrap`/`expect` cleanup remain engineering work outside this pass. Bundle
+  author signatures are closed (2026-10-31), the site-directory fuzz target is
+  closed (2026-11-22), and `bundle.toml` was removed as dead format
+  (2026-12-06).
 - Seed/anchor publication, real multi-node topology and large-swarm
   validation, open-network sybil economics, and an independent security
   review are operator/design/external work, not code that a local checkout can
@@ -727,8 +730,9 @@ Closed in code:
   devtools in the fresh context. A global, timer, fetch callback, or handler
   from the previous page cannot run against the next page's reused node ids.
 
-Not closed by this pass: browser downloads, true ESM execution (the subset is
-now rewritten and the rest rejected), script/event-handler error surfacing,
-`bundle.toml`, a CI coverage threshold, distributed tracing, and the remaining
-async `unwrap`/`expect` cleanup. The operator/external items above are
-unchanged.
+Not closed by this pass: true ESM execution (the subset is now rewritten and
+the rest rejected), script/event-handler error surfacing, a CI coverage
+threshold, distributed tracing, and the remaining async `unwrap`/`expect`
+cleanup. The operator/external items above are unchanged. Browser downloads
+and the dead `bundle.toml` manifest were closed after this snapshot
+(2026-12-06); see the status lists above.

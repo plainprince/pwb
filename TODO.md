@@ -414,8 +414,15 @@ is not mistaken for a missing local feature. Check items off as they land.
 - [ ] **Script and event-handler errors surface.** Failed page scripts and
   event handlers still print to stderr; add a visible page/status banner so a
   broken handler is not silent.
-- [ ] **Browser downloads.** Links marked `download` are followed as ordinary
-  navigations; there is no save path or download state.
+- [x] **Browser downloads.** A click (or an address-bar entry) that names a
+  file PlainWeb cannot render — `file.pwb/<path>`, `file://`, an absolute or
+  `./`-relative path, a `data:` URL — is written to the downloads directory
+  (`$PWB_DOWNLOADS`, else `~/Downloads`, else `~/.pwb/downloads`) and the page
+  stays put; a `.pwb` target is still a navigation. `Ctrl/Cmd+S` saves the
+  current page as `<title>.pwb` plus its images in `<title>_files/`. Existing
+  files are never overwritten (numeric suffix), page scripts cannot start a
+  download, and the result is reported in the devtools console, the terminal,
+  and the window title.
 - [x] **PlainJS modules are rewritten, not silently mangled.** The bundler now
   classifies ESM from a code mask (so strings, template literals, and comments
   are never touched) and consumes statements through their semicolon, which
@@ -429,9 +436,12 @@ is not mistaken for a missing local feature. Check items off as they land.
   multi-line imports, declarations, data that looks like ESM, same-line code
   after a stripped import, and the error path; `tests/esm_bundling.rs` drives
   the public `parse_site_directory` entry point.
-- [ ] **`bundle.toml` is honored or removed.** The manifest exists in
-  `pwb-browser/webpages/devtools/` but no crate reads it. Define its role
-  (title/author/assets) and implement it, or delete the stale format.
+- [x] **`bundle.toml` is honored or removed.** Deleted: the manifest in
+  `pwb-browser/webpages/devtools/` described a format no crate ever read
+  (bundles take their title from the page and their assets from the site
+  directory), so it was a stale second source of truth. A real manifest
+  format, if wanted, should be designed against the bundler rather than
+  extended from this file.
 - [x] **Site-directory fuzz target.** `fuzz/fuzz_targets/site_directory.rs`
   runs each corpus entry through the public `parse_site_directory` →
   `create_bundle` → `compress_bundle` → `decompress_bundle` path three times:
