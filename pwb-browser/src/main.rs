@@ -71,6 +71,7 @@ async fn main() {
     let mut cover_traffic = false;
     let mut identity_path: Option<PathBuf> = None;
     let mut listen_arg: Option<String> = None;
+    let mut debug = false;
     let mut i = 1;
 
     // Help message
@@ -195,6 +196,10 @@ async fn main() {
                     eprintln!("Error: --listen requires a host:port argument");
                     std::process::exit(1);
                 }
+            }
+            "--debug" => {
+                debug = true;
+                i += 1;
             }
             "-h" | "--help" => {
                 print_help();
@@ -810,6 +815,7 @@ async fn main() {
         Arc::clone(&blog),
         privacy,
         tokio::runtime::Handle::current(),
+        debug,
     )
     .expect("build browser app");
     app.set_initial_url(&target);
@@ -877,6 +883,12 @@ fn print_help() {
         "      --listen <addr>    UDP listen address (default: 0.0.0.0:0; [::]:0 for dual-stack IPv4+IPv6, 127.0.0.1:0 for localhost-only)"
     );
 
+    println!(
+        "      --debug            Developer mode: show the page-error banner under the chrome bar"
+    );
+    println!(
+        "                          (default: off; failures still print to stderr and DevTools)"
+    );
     println!("  -h, --help           Show this help message");
     println!();
     println!(

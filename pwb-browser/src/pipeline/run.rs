@@ -54,6 +54,7 @@ pub fn build_browser_app(
     blog: Arc<BlogService>,
     privacy: PrivacyMode,
     runtime: tokio::runtime::Handle,
+    debug_mode: bool,
 ) -> Result<BrowserApp, PipelineError> {
     println!("Decompiling PlainWeb binary bundle...");
     let bundle = Bundle::deserialize(bundle_bytes).map_err(PipelineError::Wire)?;
@@ -206,6 +207,8 @@ pub fn build_browser_app(
         theme,
         theme_store,
         last_theme_check: std::time::Instant::now(),
+        debug_mode,
+        shown_page_errors: 0,
     })
 }
 

@@ -411,9 +411,12 @@ is not mistaken for a missing local feature. Check items off as they land.
 - [x] **Artifact decode errors surface in the UI.** A malformed bundle or an
   invalid author signature now renders a native "cannot open page" page with
   the decode reason instead of printing to stderr and leaving the old page.
-- [ ] **Script and event-handler errors surface.** Failed page scripts and
-  event handlers still print to stderr; add a visible page/status banner so a
-  broken handler is not silent.
+- [x] **Script and event-handler errors surface.** Failed page scripts and
+  event handlers print one line to stderr and the full stack to the devtools
+  console. Developer mode (`--debug`, off by default) also raises a banner
+  under the chrome bar naming the newest failure and counting older ones, so a
+  broken handler is not silent with devtools closed. The banner is page state:
+  it goes away on the next navigation with the handlers that caused it.
 - [x] **Browser downloads.** A click (or an address-bar entry) that names a
   file PlainWeb cannot render — `file.pwb/<path>`, `file://`, an absolute or
   `./`-relative path, a `data:` URL — is written to the downloads directory

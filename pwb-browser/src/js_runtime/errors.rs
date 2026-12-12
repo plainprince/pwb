@@ -55,6 +55,7 @@ fn report_rejections(dom_handle: &DomHandle) {
     let pending: Vec<JsDiagnostic> =
         UNHANDLED_REJECTIONS.with(|queue| queue.borrow_mut().drain(..).collect());
     for diagnostic in pending {
+        dom_handle.record_page_error(&diagnostic.summary);
         eprintln!("[JS] {}", diagnostic.summary);
         for frame in &diagnostic.frames {
             eprintln!("[JS] {frame}");
@@ -180,11 +181,13 @@ fn stack_frames(stack: &str) -> Vec<String> {
         .collect()
 }
 
-/// Report a caught error: one `[JS]` line on stderr and a console entry in the
+/// Report a caught error: one `[JS]` line on stderr, a console entry in the
 /// devtools panel (a hidden panel still records it, so opening devtools later
-/// shows what failed).
+/// shows what failed), and the one-line summary in the window's error banner
+/// (so a failure is visible even when devtools are closed).
 pub(crate) fn report_error(dom_handle: &DomHandle, caught: &CaughtError<'_>) {
     let diagnostic = describe(caught);
+    dom_handle.record_page_error(&diagnostic.summary);
     eprintln!("[JS] {}", diagnostic.summary);
     for frame in &diagnostic.frames {
         eprintln!("[JS] {frame}");

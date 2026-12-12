@@ -523,10 +523,12 @@ Production gaps:
   fresh context. JS still runs in script mode: ESM is not executed.
 - *(Fixed)* The window has tabs, per-tab history, bookmarks, an editable address bar, reload/back/forward, and downloads (2026-12-06): a click or address-bar target that names a file PlainWeb cannot render is saved to `$PWB_DOWNLOADS` / `~/Downloads` / `~/.pwb/downloads` without leaving the page, and `Ctrl/Cmd+S` saves the page as `<title>.pwb` plus its images.
 - *(Fixed)* `SystemDomain::Network` renders the live address/peer/service page and `Help` renders the system-domain index with namespace and credit rules.
-- *(Partial 2026-10-31)* Artifact decode failures (including an invalid author
+- *(Fixed 2026-12-09)* Artifact decode failures (including an invalid author
   signature) now render a native error page with the reason. Page-script and
-  event-handler failures still print to stderr, so a broken handler can remain
-  silent.
+  event-handler failures print one line to stderr and record the full stack in
+  the devtools console; developer mode (`--debug`, off by default) also raises a
+  banner under the chrome bar that names the newest failure and counts older
+  ones, so a broken handler is not silent with devtools closed.
 
 ### `pwb-web` / wire format
 
@@ -700,8 +702,10 @@ Not closed by this pass, and not to be mistaken for done:
   trustworthy publication-time protocol; local heuristics would be gameable.
 - True ESM execution (module objects, live bindings, dynamic import) is still
   not supported; the bundler rewrites the documented script-mode subset and
-  rejects the rest loudly. Consistent in-UI script/handler error surfacing
-  remains a separate feature. Per-page JS/dom isolation is closed (2026-10-31),
+  rejects the rest loudly. In-UI script/handler error surfacing is closed
+  (2026-12-09) by the opt-in (`--debug`) page-error banner under the chrome bar.
+  Per-page JS/dom
+  isolation is closed (2026-10-31),
   the ESM rewrite is closed (2026-11-22), and browser downloads are closed
   (2026-12-06).
 - A CI coverage threshold, distributed tracing, and the remaining async

@@ -458,7 +458,7 @@ fn test_find_title_for_node() {
 
 use super::app::BrowserApp;
 use super::{build_browser_app, PipelineError};
-use crate::shell::ChromeAction;
+use crate::shell::{ChromeAction, ERROR_BANNER_ID};
 use pwb_core::crypto::ContentId;
 use pwb_core::net::{NodeConfig, NodeEngine};
 use pwb_core::wire::{Bundle, CURRENT_VERSION};
@@ -546,6 +546,7 @@ fn build_app(bytes: &[u8]) -> Result<(BrowserApp, tokio::runtime::Runtime), Pipe
         blog,
         PrivacyMode::Direct,
         runtime.handle().clone(),
+        false,
     )?;
     Ok((app, runtime))
 }
@@ -820,6 +821,37 @@ fn chrome_actions_drive_tabs_history_bookmarks_and_pages() {
     assert!(h.app.handle_chrome_action(ChromeAction::SelectTab(0)));
     assert_eq!(h.app.shell.current_url(), "welcome.plain");
     assert!(has_chrome(&h.app.dom_handle_render.dom.borrow()));
+}
+
+#[test]
+fn page_error_banner_only_shows_in_debug_mode() {
+    let mut h = harness();
+    h.app
+        .dom_handle_render
+        .page_errors
+        .borrow_mut()
+        .push("Uncaught Error: boom".into());
+
+    h.app.sync_error_banner();
+    assert!(
+        crate::dom::find_node_by_id_ref(
+            &h.app.dom_handle_render.dom.borrow().root,
+            ERROR_BANNER_ID
+        )
+        .is_none(),
+        "a normal session never draws the banner"
+    );
+
+    h.app.debug_mode = true;
+    h.app.sync_error_banner();
+    assert!(
+        crate::dom::find_node_by_id_ref(
+            &h.app.dom_handle_render.dom.borrow().root,
+            ERROR_BANNER_ID
+        )
+        .is_some(),
+        "debug mode draws the banner for a recorded failure"
+    );
 }
 
 #[test]

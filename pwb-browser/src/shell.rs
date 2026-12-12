@@ -28,6 +28,10 @@ pub const CHROME_PREFIX: &str = "__pwb_";
 /// search page, so an empty tab is one keystroke away from a query.
 pub const NEW_TAB_URL: &str = "search.plain";
 
+/// Element id of the page-error banner. Like [`CHROME_PREFIX`] ids, it is
+/// browser chrome and cannot come from a page bundle.
+pub const ERROR_BANNER_ID: &str = "__pwb_errors";
+
 /// One open tab. `history`/`index` implement per-tab back/forward; navigating
 /// truncates the forward entries (standard browser behavior).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1158,6 +1162,90 @@ pub fn install_chrome(
         None => dom.root.children.push(chrome),
     }
 }
+
+/// Mount (or remove) the "page JavaScript failed" banner under the chrome bar.
+///
+/// The pipeline calls this only in debug mode (`--debug`); a normal session
+/// keeps page failures on stderr and in the devtools console. The banner names
+/// the newest failure, counts the rest, and keeps the full list in its tooltip.
+/// It is rebuilt from the page-error log, so it goes away on the next
+/// navigation with the rest of the page state.
+pub fn install_error_banner(
+    dom: &mut Dom,
+    errors: &[String],
+    theme: &Theme,
+    viewport_width: u32,
+    viewport_height: u32,
+) {
+    dom.root
+        .children
+        .retain(|child| child.attributes.get("id").map(String::as_str) != Some(ERROR_BANNER_ID));
+    let Some(newest) = errors.last() else {
+        return;
+    };
+    let metrics = Metrics::for_window(theme, viewport_width, viewport_height);
+    let base = max_node_id(&dom.root) + 1;
+    let mut banner = plain_node(base, Tag::View, Some(ERROR_BANNER_ID), "pwb-errors");
+    for (name, value) in [
+        ("position", "fixed".to_string()),
+        ("top", format!("{}px", metrics.chrome_height)),
+        ("left", "0px".to_string()),
+        ("width", "100%".to_string()),
+        ("flex-direction", "row".to_string()),
+        ("align-items", "center".to_string()),
+        ("gap", format!("{}px", metrics.gap)),
+        (
+            "padding",
+            format!("{}px {}px", metrics.gap, metrics.gap * 2.0),
+        ),
+        ("background-color", theme::color_hex(&theme.colors.chrome)),
+        (
+            "border-bottom",
+            format!("1px solid {}", theme::color_hex(&theme.colors.border)),
+        ),
+    ] {
+        banner.attributes.insert(name.to_string(), value);
+    }
+    banner
+        .attributes
+        .insert("title".to_string(), errors.join("\n"));
+
+    let mut label = format!("\u{26a0} Page JavaScript failed: {}", condense(newest));
+    if errors.len() > 1 {
+        label.push_str(&format!(
+            " (+{} more \u{2014} open DevTools)",
+            errors.len() - 1
+        ));
+    }
+    let mut text = text_node(base + 1, &label, "pwb-errors-text");
+    text.attributes
+        .insert("color".to_string(), theme::color_hex(&theme.page.danger));
+    text.attributes
+        .insert("font-size".to_string(), format!("{}px", metrics.ui_font));
+    banner.children.push(text);
+
+    // Same stacking rule as the chrome: above the page, below devtools.
+    let devtools = dom.root.children.iter().position(|child| {
+        child.attributes.get("data-devtools").map(String::as_str) == Some("root")
+    });
+    let node = crate::dom::dom_node_from_plain(&banner);
+    match devtools {
+        Some(index) => dom.root.children.insert(index, node),
+        None => dom.root.children.push(node),
+    }
+}
+
+/// Shorten an error summary for a one-line banner without splitting a
+/// multi-byte character.
+fn condense(summary: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    if summary.chars().count() <= MAX_CHARS {
+        return summary.to_string();
+    }
+    let mut out: String = summary.chars().take(MAX_CHARS - 1).collect();
+    out.push('\u{2026}');
+    out
+}
 /// native `<link>` elements, so clicking one navigates without JavaScript.
 pub fn list_page(shell: &Shell, theme: &Theme, kind: &str) -> Vec<u8> {
     let (title, entries): (&str, Vec<(&str, String)>) = match kind {
@@ -1978,5 +2066,63 @@ mod tests {
                 assert!((status.rect.height() - settings.rect.height()).abs() < 1.0);
             }
         }
+    }
+
+    #[test]
+    fn error_banner_names_the_newest_failure_under_the_chrome() {
+        let theme = theme();
+        let metrics = Metrics::for_window(&theme, 900, 650);
+        let mut dom = chrome_dom(&shell(), 900, 650);
+        let failures = vec![
+            "Uncaught TypeError: is not a function".to_string(),
+            "Uncaught ReferenceError: missing is not defined".to_string(),
+        ];
+
+        install_error_banner(&mut dom, &failures, &theme, 900, 650);
+        // A refresh replaces the banner instead of stacking another one.
+        install_error_banner(&mut dom, &failures, &theme, 900, 650);
+        assert_eq!(
+            dom.root
+                .children
+                .iter()
+                .filter(
+                    |child| child.attributes.get("id").map(String::as_str) == Some(ERROR_BANNER_ID)
+                )
+                .count(),
+            1,
+            "one banner per window"
+        );
+
+        fn text_of(node: &DomNode) -> String {
+            let mut out = node.text.clone().unwrap_or_default();
+            for child in &node.children {
+                out.push_str(&text_of(child));
+            }
+            out
+        }
+        let (banner_id, label) = {
+            let banner = crate::dom::find_node_by_id_ref(&dom.root, ERROR_BANNER_ID)
+                .expect("banner mounted");
+            (banner.id, text_of(banner))
+        };
+        // The newest failure is named; older ones are counted.
+        assert!(
+            label.contains("ReferenceError: missing is not defined"),
+            "{label}"
+        );
+        assert!(label.contains("(+1 more"), "{label}");
+        // It hangs directly under the chrome bar, not over the address field.
+        let layout = crate::layout::build_layout_tree(&dom, 900, 650, 0.0);
+        let banner = crate::layout::find_box_by_id(&layout, banner_id).expect("banner lays out");
+        assert!(
+            (banner.rect.top() - metrics.chrome_height).abs() < 1.0,
+            "banner top {} vs chrome {}",
+            banner.rect.top(),
+            metrics.chrome_height
+        );
+
+        // Clearing the page-error log (navigation) removes it.
+        install_error_banner(&mut dom, &[], &theme, 900, 650);
+        assert!(crate::dom::find_node_by_id_ref(&dom.root, ERROR_BANNER_ID).is_none());
     }
 }

@@ -168,6 +168,13 @@ pub struct BrowserApp {
     pub(super) last_theme_check: std::time::Instant,
     /// Whether remote lookups use onion circuits or the direct transport.
     pub(super) privacy: PrivacyMode,
+    /// How many entries of `dom_handle_render.page_errors` the error banner
+    /// already shows, so a check only rebuilds it when a new failure lands.
+    pub(super) shown_page_errors: usize,
+    /// Developer mode (`--debug`). Off by default: page failures still go to
+    /// stderr and the devtools console, but only debug mode draws the banner
+    /// under the chrome bar.
+    pub(super) debug_mode: bool,
 }
 
 /// How many top hits a federated search prefetches so "Visit Site" resolves
@@ -653,6 +660,28 @@ impl BrowserApp {
             true
         } else {
             false
+        }
+    }
+
+    /// Mount the "page JavaScript failed" banner when debug mode is on and
+    /// page code has failed since the last check. Runs after navigation and on
+    /// every idle tick. Outside debug mode the page-error log is left alone,
+    /// so a normal session never shows the banner.
+    pub(super) fn sync_error_banner(&mut self) {
+        if !self.debug_mode {
+            return;
+        }
+        let errors = self.dom_handle_render.page_errors();
+        if errors.len() == self.shown_page_errors {
+            return;
+        }
+        let (width, height) = self.logical_window_size();
+        if let Ok(mut dom) = self.dom_handle_render.dom.try_borrow_mut() {
+            shell::install_error_banner(&mut dom, &errors, &self.theme, width, height);
+            self.shown_page_errors = errors.len();
+            if let Some(w) = self.window.as_ref() {
+                w.request_redraw();
+            }
         }
     }
 
@@ -1296,6 +1325,9 @@ impl BrowserApp {
         // keeping them would let one page run code against the next page.
         self.dom_handle_render.reset_page_state();
         reset_js_context();
+        // The previous page's failures are gone with its handlers, and so is
+        // its banner: a fresh page starts without one.
+        self.shown_page_errors = 0;
 
         // Keep the exact bytes so `Ctrl/Cmd+S` saves the page as served.
         self.current_bundle = bytes.to_vec();
@@ -1351,6 +1383,8 @@ impl BrowserApp {
                 }
             }
         }
+        // Surface a page script that threw while this page was installed.
+        self.sync_error_banner();
 
         // Update window title.
         if let Some(w) = self.window.as_ref() {
@@ -1545,6 +1579,10 @@ impl ApplicationHandler for BrowserApp {
         let mut fired = false;
         fired |= crate::js_runtime::pump_timers(&self.dom_handle_render);
         fired |= crate::js_runtime::poll_async_ops(&self.dom_handle_render);
+        // Event handlers, timers, and fetch/WebSocket callbacks all report
+        // failures through the same page-error log; this is the one place that
+        // mirrors a new failure into the visible banner.
+        self.sync_error_banner();
         if fired {
             if let Some(w) = self.window.as_ref() {
                 let inner = w.inner_size();

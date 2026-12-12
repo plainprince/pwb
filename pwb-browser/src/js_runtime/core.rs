@@ -92,7 +92,16 @@ pub struct DomHandle {
     /// Node ids to scroll to their bottom on the next redraw (the devtools
     /// console output auto-scrolls to the newest line).
     pub scroll_to_bottom: Rc<RefCell<Vec<usize>>>,
+    /// Recent page-script failures (script, handler, timer, promise) as
+    /// one-line summaries, oldest first. The devtools console keeps the full
+    /// stacks; this short list is what the window's error banner shows so a
+    /// broken handler is not silent when devtools are closed.
+    pub page_errors: Rc<RefCell<Vec<String>>>,
 }
+
+/// How many page errors the banner remembers. Older entries are dropped; the
+/// devtools console still has every line.
+pub const MAX_PAGE_ERRORS: usize = 8;
 
 impl DomHandle {
     /// Drop every piece of page-scoped state before a top-level navigation:
@@ -113,6 +122,7 @@ impl DomHandle {
         *self.pending_room.borrow_mut() = None;
         *self.pending_blog.borrow_mut() = None;
         self.scroll_to_bottom.borrow_mut().clear();
+        self.page_errors.borrow_mut().clear();
         // A new WebApiState drops the old async queue, WebSocket outbound
         // queues, session storage, and detached nodes. Background threads that
         // still hold a clone deliver into the old queue, which the new page
@@ -136,7 +146,27 @@ impl DomHandle {
             pending_blog: Rc::new(RefCell::new(None)),
             web: WebApiState::new(),
             scroll_to_bottom: Rc::new(RefCell::new(Vec::new())),
+            page_errors: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    /// Remember a page-script failure for the window's error banner. A repeat
+    /// of the newest error is ignored so a handler that fails on every event
+    /// does not fill the banner with copies of one line.
+    pub fn record_page_error(&self, summary: &str) {
+        let mut errors = self.page_errors.borrow_mut();
+        if errors.last().map(String::as_str) == Some(summary) {
+            return;
+        }
+        if errors.len() >= MAX_PAGE_ERRORS {
+            errors.remove(0);
+        }
+        errors.push(summary.to_string());
+    }
+
+    /// Snapshot of the recorded page errors, oldest first.
+    pub fn page_errors(&self) -> Vec<String> {
+        self.page_errors.borrow().clone()
     }
 }
 

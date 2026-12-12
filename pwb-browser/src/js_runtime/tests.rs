@@ -368,6 +368,25 @@ fn test_js_error_reports_message() {
 }
 
 #[test]
+fn test_page_errors_are_recorded_for_the_banner() {
+    let mut handle = test_handle();
+    execute_script(&handle, "throw new Error('first');").unwrap_err();
+    execute_script(&handle, "throw new Error('first');").unwrap_err();
+    assert_eq!(
+        handle.page_errors(),
+        vec!["Uncaught Error: first".to_string()],
+        "a repeated failure is recorded once"
+    );
+    execute_script(&handle, "throw new Error('second');").unwrap_err();
+    assert_eq!(handle.page_errors().len(), 2);
+    handle.reset_page_state();
+    assert!(
+        handle.page_errors().is_empty(),
+        "navigation clears the log with the rest of the page state"
+    );
+}
+
+#[test]
 fn test_devtools_tab_switching_end_to_end() {
     // Integration: mount the real devtools directory like the pipeline, run its
     // script, then dispatch a tab click and verify the display attributes change.
