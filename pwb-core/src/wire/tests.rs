@@ -290,3 +290,62 @@ fn test_deeply_nested_tree_is_rejected() {
     let err = Bundle::deserialize(&raw).expect_err("deep tree is rejected");
     assert!(matches!(err, WireError::TreeTooDeep));
 }
+
+#[test]
+fn test_symbol_table_intern_reuses_ids() {
+    let mut table = SymbolTable::new();
+    assert_eq!(table.intern("title"), 0);
+    assert_eq!(table.intern("class"), 1);
+    assert_eq!(table.intern("title"), 0);
+    assert_eq!(table.intern(""), 2);
+    assert_eq!(table.get(0), Some("title"));
+    assert_eq!(table.get(1), Some("class"));
+    assert_eq!(table.get(2), Some(""));
+    assert_eq!(table.get(3), None);
+}
+
+#[test]
+fn test_symbol_table_encode_decode_roundtrip() {
+    let mut table = SymbolTable::new();
+    for s in ["title", "class", "title", "card"] {
+        table.intern(s);
+    }
+    let mut out = vec![0xAA];
+    table.encode(&mut out);
+
+    let mut cursor = 1;
+    let decoded = SymbolTable::decode(&out, &mut cursor).expect("decode");
+    assert_eq!(cursor, out.len());
+    assert_eq!(decoded.get(0), Some("title"));
+    assert_eq!(decoded.get(1), Some("class"));
+    assert_eq!(decoded.get(2), Some("card"));
+    assert_eq!(decoded.get(3), None);
+
+    // The decoded table hands out the same ids instead of appending duplicates.
+    let mut decoded = decoded;
+    assert_eq!(decoded.intern("card"), 2);
+    assert_eq!(decoded.intern("new"), 3);
+}
+
+#[test]
+fn test_symbol_table_decode_rejects_truncated_input() {
+    for src in [
+        vec![],
+        vec![0],
+        vec![0, 1],
+        vec![0, 1, 0],
+        vec![0, 1, 0, 4, b'a', b'b'],
+    ] {
+        let mut cursor = 0;
+        let err = SymbolTable::decode(&src, &mut cursor).expect_err("truncated input");
+        assert_eq!(err, WireError::UnexpectedEof, "src={src:?}");
+    }
+}
+
+#[test]
+fn test_symbol_table_decode_rejects_invalid_utf8() {
+    let src = vec![0, 1, 0, 1, 0xFF];
+    let mut cursor = 0;
+    let err = SymbolTable::decode(&src, &mut cursor).expect_err("invalid utf8");
+    assert!(matches!(err, WireError::CorruptedData(_)));
+}
