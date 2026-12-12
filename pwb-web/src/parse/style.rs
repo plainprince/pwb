@@ -4,8 +4,8 @@ use pwb_core::spec::{Color, PlainNode, StyleProperty, UnitValue};
 ///
 /// Rules are returned in source order: later blocks override earlier ones
 /// (`.tab-content.active { display: block }` must beat the preceding
-/// `.tab-content { display: none }`). A repeated selector extends its first
-/// entry instead of creating a second one.
+/// `.tab-content { display: none }`). Repeated selectors remain separate
+/// blocks so declarations keep their position relative to other rules.
 pub fn parse_pss_stylesheet(content: &str) -> Vec<(String, Vec<StyleProperty>)> {
     let mut rules: Vec<(String, Vec<StyleProperty>)> = Vec::new();
     let content = strip_pss_comments(content);
@@ -181,11 +181,7 @@ pub fn parse_pss_stylesheet(content: &str) -> Vec<(String, Vec<StyleProperty>)> 
             }
 
             if !selector.is_empty() && !properties.is_empty() {
-                if let Some((_, existing)) = rules.iter_mut().find(|(s, _)| *s == selector) {
-                    existing.extend(properties);
-                } else {
-                    rules.push((selector, properties));
-                }
+                rules.push((selector, properties));
             }
         }
     }
