@@ -133,3 +133,5 @@ README. Every merged contribution earns a line here.
 
 ### IMPORTANT NOTICE
 This repo is not a dumping ground for AI slop.
+
+Support me: XMR `88EFNu1r7W8YEMv6Zh2b9CKqxkrToEQEFhG4iNUMLmEEbfvdkz1Duisi86GN8GYsYcFBFMtvzGfev4ZaX5muk5gD2NUdn2K`
