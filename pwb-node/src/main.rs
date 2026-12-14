@@ -20,6 +20,7 @@ use pwb_node::identity::IdentityManager;
 use pwb_node::join;
 use pwb_node::peers;
 use pwb_node::persist;
+use pwb_node::privacy;
 use pwb_node::search::SearchEngine;
 use pwb_node::system::SystemDomainHandler;
 use pwb_node::verifier::{IndexProof, PeerVerifier};
@@ -1797,33 +1798,54 @@ async fn main() {
     // this node's address.
     if let Some(query) = private_search_query {
         run_daemon = false;
-        println!("\n[Search] Private (onion) query for '{}'…", query);
-        match federation.query_private_report(&query).await {
-            Err(e) => {
-                eprintln!("[Search] {e}");
+        // A one-shot private query runs before PeerExchange gossip can fill
+        // the peer table: `connect_bootstrap_verified` joins through one seed
+        // by design. Dial the rest of the seed list and wait (bounded) for
+        // enough direct peers, instead of failing the lookup on that one.
+        let mut routing_ready = true;
+        match privacy::ensure_direct_peers(
+            &engine,
+            &effective_bootstrap,
+            privacy::PRIVATE_PEER_WAIT,
+        )
+        .await
+        {
+            Ok(available) => println!("[Search] Private routing ready: {available} direct peer(s)"),
+            Err(error) => {
+                eprintln!("[Search] {error}");
+                routing_ready = false;
                 action_failed = true;
             }
-            Ok(report) => {
-                let partial = report.partial();
-                let answered = report.shards_answered;
-                let expected = report.shards_expected;
-                let results = report.results;
-                if results.is_empty() {
-                    println!("  No results from the sharded index.");
+        }
+        if routing_ready {
+            println!("\n[Search] Private (onion) query for '{}'…", query);
+            match federation.query_private_report(&query).await {
+                Err(e) => {
+                    eprintln!("[Search] {e}");
+                    action_failed = true;
                 }
-                for (idx, result) in results.iter().enumerate() {
-                    println!(
-                        "  #{}: \"{}\" | CID: {} | Rank: {:.2}",
-                        idx + 1,
-                        result.title,
-                        result.content_id,
-                        result.rank_score
-                    );
-                }
-                if partial {
-                    println!(
-                        "  [Partial] {answered}/{expected} shards answered; results may be incomplete."
-                    );
+                Ok(report) => {
+                    let partial = report.partial();
+                    let answered = report.shards_answered;
+                    let expected = report.shards_expected;
+                    let results = report.results;
+                    if results.is_empty() {
+                        println!("  No results from the sharded index.");
+                    }
+                    for (idx, result) in results.iter().enumerate() {
+                        println!(
+                            "  #{}: \"{}\" | CID: {} | Rank: {:.2}",
+                            idx + 1,
+                            result.title,
+                            result.content_id,
+                            result.rank_score
+                        );
+                    }
+                    if partial {
+                        println!(
+                            "  [Partial] {answered}/{expected} shards answered; results may be incomplete."
+                        );
+                    }
                 }
             }
         }

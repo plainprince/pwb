@@ -13,12 +13,14 @@
 //! which let any peer predict every circuit.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use pwb_core::crypto::{DhPublicKey, PublicKey};
 use pwb_core::dht::NodeId;
-use pwb_core::net::NodeEngine;
+use pwb_core::net::{BootstrapPeer, NodeEngine};
 use rand::seq::SliceRandom;
 use rand::Rng;
+use tokio::task::JoinSet;
 
 /// How a browser or node performs a remote lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub enum PrivacyMode {
 pub const MIN_ONION_HOPS: usize = 3;
 /// Maximum hops accepted by the onion layer.
 pub const MAX_ONION_HOPS: usize = 6;
+/// How long a one-shot private lookup waits for enough direct peers.
+pub const PRIVATE_PEER_WAIT: Duration = Duration::from_secs(5);
+/// Timeout for one extra bootstrap dial while filling the peer table.
+const PEER_DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How often the waiter re-reads the peer table.
+const PEER_WAIT_POLL: Duration = Duration::from_millis(25);
 /// Peer count at which an extra hop is affordable (distinct relays +).
 const HOPS4_MIN_PEERS: usize = 10;
 /// Peer count at which five hops become affordable.
@@ -51,6 +59,12 @@ pub enum PrivacyError {
     BadHopCount(usize),
     /// Fewer direct peers are available than the path needs.
     NotEnoughPeers { needed: usize, available: usize },
+    /// A bounded wait for direct peers ended before the path could be built.
+    NotEnoughPeersAfterWait {
+        needed: usize,
+        available: usize,
+        waited: Duration,
+    },
     /// A pinned exit is not a direct peer.
     ExitNotConnected(String),
     /// A peer key could not be converted into an onion key.
@@ -70,6 +84,15 @@ impl std::fmt::Display for PrivacyError {
                 f,
                 "private routing needs {needed} direct peers, have {available}"
             ),
+            PrivacyError::NotEnoughPeersAfterWait {
+                needed,
+                available,
+                waited,
+            } => write!(
+                f,
+                "private routing needs {needed} direct peers, have {available} after waiting {:.1}s",
+                waited.as_secs_f64()
+            ),
             PrivacyError::ExitNotConnected(key) => {
                 write!(f, "requested onion exit {key} is not a direct peer")
             }
@@ -84,6 +107,79 @@ impl std::fmt::Display for PrivacyError {
 }
 
 impl std::error::Error for PrivacyError {}
+
+/// Make sure the engine knows enough direct peers to build a private path.
+///
+/// [`NodeEngine::connect_bootstrap_verified`] joins through one seed on
+/// purpose: a long-running node learns the rest of the swarm from
+/// `PeerExchange` gossip. A one-shot `--private-search` process asks for a
+/// circuit before that gossip round arrives, so when the table is short this
+/// dials every configured bootstrap peer that is not known yet, in parallel,
+/// then waits up to `wait` for [`recommended_hops`] direct peers. A failed
+/// dial is removed from the table again, so `available` counts only peers that
+/// answered a liveness probe. A peer learned from `PeerExchange` during the
+/// wait also counts.
+///
+/// Returns the direct-peer count when the swarm is large enough, or
+/// [`PrivacyError::NotEnoughPeersAfterWait`] with the count it reached and how
+/// long it waited.
+pub async fn ensure_direct_peers(
+    engine: &NodeEngine,
+    bootstrap: &[BootstrapPeer],
+    wait: Duration,
+) -> Result<usize, PrivacyError> {
+    let needed = recommended_hops(engine);
+    let mut available = direct_peers(engine).len();
+    if available >= needed {
+        return Ok(available);
+    }
+
+    let started = Instant::now();
+    let local = engine.public_key();
+    let known: HashSet<PublicKey> = engine
+        .peer_table()
+        .lock()
+        .unwrap()
+        .keys()
+        .copied()
+        .collect();
+    let mut dials = JoinSet::new();
+    for peer in bootstrap {
+        if peer.public_key == local || known.contains(&peer.public_key) {
+            continue;
+        }
+        let engine = engine.clone();
+        let address = peer.address;
+        let public_key = peer.public_key;
+        dials.spawn(async move {
+            let joined = engine
+                .dial(address, public_key, PEER_DIAL_TIMEOUT)
+                .await
+                .is_ok();
+            if !joined {
+                engine.remove_peer(&public_key);
+            }
+            joined
+        });
+    }
+    while dials.join_next().await.is_some() {}
+
+    loop {
+        available = direct_peers(engine).len();
+        if available >= needed {
+            return Ok(available);
+        }
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(PrivacyError::NotEnoughPeersAfterWait {
+                needed,
+                available,
+                waited,
+            });
+        }
+        tokio::time::sleep(PEER_WAIT_POLL.min(wait - waited)).await;
+    }
+}
 
 /// Every direct peer in the live peer table, excluding this node.
 pub fn direct_peers(engine: &NodeEngine) -> Vec<PublicKey> {
