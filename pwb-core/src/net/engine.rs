@@ -506,6 +506,7 @@ impl NodeEngine {
                     onion_subscribers,
                     onion_request_subscribers,
                     pending_onion_replies,
+                    pending_forwards: Mutex::new(Vec::new()),
                     relay_subscribers,
                     rendezvous_subscribers,
                     outgoing_tx: onion_outgoing,
@@ -1999,6 +2000,58 @@ impl NodeEngine {
             }
         }
         connected
+    }
+
+    /// Advertise this node's peer table to every known peer right now.
+    ///
+    /// The periodic [`peer_exchange_loop`] does the same on a timer. A private
+    /// lookup on a young swarm cannot wait for that round: the circuit's relays
+    /// must know each other before a multi-hop cell reaches them. The advertised
+    /// entries are ordinary untrusted gossip; receivers merge them through the
+    /// same `PeerExchange` caps and still require authentication.
+    ///
+    /// Returns how many peers received the table.
+    pub fn announce_peer_table_now(&self, sender_pubkey: PublicKey) -> usize {
+        let peers: Vec<(SocketAddr, PublicKey)> = {
+            use rand::seq::SliceRandom;
+            let table = self.peer_table.lock().unwrap();
+            let mut all: Vec<(SocketAddr, PublicKey)> =
+                table.values().map(|p| (p.address, p.public_key)).collect();
+            if all.len() > PEER_EXCHANGE_ADVERTISED_MAX {
+                all.shuffle(&mut OsRng);
+                all.truncate(PEER_EXCHANGE_ADVERTISED_MAX);
+            }
+            all
+        };
+        if peers.is_empty() {
+            return 0;
+        }
+        let advertised = peers.len() as u64;
+        let message = NetworkMessage::PeerExchange {
+            peers,
+            sender_pubkey,
+        };
+        let targets: Vec<PublicKey> = self
+            .peer_table
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|key| *key != sender_pubkey)
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        // Serving the table is rendezvous work, metered exactly like the
+        // periodic loop: table bytes once per recipient.
+        let table_bytes = serde_json::to_vec(&message).map_or(0, |bytes| bytes.len() as u64);
+        if table_bytes > 0 {
+            self.report_rendezvous(RendezvousEvent::PeerTableServed {
+                peers: advertised,
+                bytes: table_bytes.saturating_mul(targets.len() as u64),
+            });
+        }
+        self.send_to_each(&targets, message, SendFlags::EMPTY)
     }
 
     /// Address of the bound LAN discovery socket, or `None` when discovery is
