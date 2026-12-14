@@ -542,3 +542,15 @@ UDP transport stack:
 
 See `CONTRIBUTING.md` for build, lint, test, and coverage requirements, plus
 the no-purely-AI-generated-code policy.
+
+## Signature agility (open)
+
+- [ ] **Tag signatures with a type, or store them as a multihash.** Every
+  signature on the wire is a bare Ed25519 value, and the verifier's algorithm
+  is implied by the field's position in the message, so swapping the curve or
+  hash later means changing every message and every persisted record at once.
+  A one-byte algorithm tag, or a multihash-style `<code><length><digest>`
+  prefix, would let a reader pick the verifier and let old and new signatures
+  coexist during a migration. Git is the cautionary case: SHA-1 was baked into
+  the object format, and moving off it took years of coordinated work. Raised
+  in the HN thread on the project.

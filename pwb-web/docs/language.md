@@ -190,7 +190,7 @@ keep the case you wrote, so keep selector, class, and id names lowercase.
 
 - Specificity: id = 100, each class = 10, tag = 1. Higher wins; equal
   specificity falls back to source order, later rules win.
-- A repeated selector extends the earlier rule instead of replacing it.
+- Repeated selectors keep declarations from all blocks in source order.
 - `font-size` and `color` inherit to descendants. Everything else applies only
   to the matched element.- Rules are flattened into attributes after the markup is parsed, so a
   stylesheet declaration **replaces** a same-named markup attribute (for

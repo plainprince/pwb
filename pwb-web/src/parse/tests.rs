@@ -677,3 +677,37 @@ view { color: #ff0000; }
         "single class must not match the compound selector"
     );
 }
+
+#[test]
+fn test_repeated_selectors_preserve_declaration_source_order() {
+    for (stylesheet, color, padding) in [
+        (
+            ".a { color: #ff0000; } .b { color: #00ff00; } .a { color: #0000ff; }",
+            "#0000ff",
+            None,
+        ),
+        (
+            ".a { color: #ff0000; } .b { color: #00ff00; } .a { padding: 8px; }",
+            "#00ff00",
+            Some("8px"),
+        ),
+        (
+            ".a.b { color: #ff0000; } .a { color: #00ff00; } .a { color: #0000ff; }",
+            "#ff0000",
+            None,
+        ),
+    ] {
+        let mut root = parse_pml_markup("<view class='a b'></view>").expect("parses");
+        apply_stylesheet(&mut root, &parse_pss_stylesheet(stylesheet));
+        assert_eq!(
+            root.attributes.get("color").map(String::as_str),
+            Some(color),
+            "{stylesheet}"
+        );
+        assert_eq!(
+            root.attributes.get("padding").map(String::as_str),
+            padding,
+            "{stylesheet}"
+        );
+    }
+}

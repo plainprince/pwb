@@ -925,6 +925,11 @@ impl DistributedSearch {
     /// Like [`Self::query_private`], plus shard coverage for a partial-result
     /// warning.
     pub async fn query_private_report(&self, query: &str) -> Result<SearchReport, PrivacyError> {
+        // A young swarm has not gossiped yet, so a relay may not know the
+        // next hop of the circuit it is asked to forward. Hand every direct
+        // peer the table first (the same message the periodic loop sends),
+        // so relays can resolve each other before the first cell arrives.
+        self.engine.announce_peer_table_now(self.keypair.public);
         let terms = search::tokenize(query);
         let mut postings = Vec::new();
         let mut receipts = Vec::new();

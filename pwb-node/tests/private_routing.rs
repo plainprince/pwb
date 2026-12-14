@@ -25,7 +25,7 @@ use pwb_core::spec::{PlainNode, Tag};
 use pwb_node::domain::{DomainRegistry, DomainService};
 use pwb_node::federation::DistributedSearch;
 use pwb_node::host::ArtifactHost;
-use pwb_node::privacy::PrivacyMode;
+use pwb_node::privacy::{self, PrivacyMode};
 use pwb_node::search::SearchEngine;
 
 /// Whether this host routes a loopback alias such as `127.0.0.2`. Linux does
@@ -301,6 +301,209 @@ async fn private_search_fetch_and_domain_resolution_use_onion_circuits() {
         handle.abort();
     }
     for (_, engine, _) in relays {
+        engine.stop().await;
+    }
+    requester.stop().await;
+}
+
+/// A private query must work on a young swarm that has not gossiped yet.
+///
+/// Four fresh seeds know only the requester that dialled them; they do not
+/// know each other. Every relay used to drop the cell for its unknown next
+/// hop, so the query failed with "no shard node answered" until a gossip
+/// round ran. The private query now announces the requester's peer table
+/// first, and a held cell is retried when the next hop becomes known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_swarm_without_gossip_answers_a_private_query() {
+    let distinct_aliases = (2..=5).all(|n| loopback_alias_is_bindable(&format!("127.0.0.{n}")));
+    let mut seeds = Vec::new();
+    for index in 0..4 {
+        let key = Keypair::generate();
+        let host = if distinct_aliases {
+            format!("127.0.0.{}", index + 2)
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let (engine, addr) = start_engine(key.clone(), &host).await;
+        seeds.push((key, engine, addr));
+    }
+    // Deliberately no connect_to between the seeds: no gossip round has run.
+
+    let bootstrap: Vec<BootstrapPeer> = seeds
+        .iter()
+        .map(|(key, _, addr)| BootstrapPeer {
+            address: *addr,
+            public_key: key.public,
+        })
+        .collect();
+    let requester_key = Keypair::generate();
+    let requester = NodeEngine::new(NodeConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        keypair: requester_key.clone(),
+        bootstrap_peers: bootstrap.clone(),
+        stun_server: None,
+        max_peers: 32,
+        heartbeat_interval: Duration::from_secs(30),
+    });
+    requester.start().await.expect("engine start");
+
+    let bytes = bundle_bytes("fresh swarm", "a fresh seed answers without gossip");
+    let content_id = ContentId::compute(&bytes);
+    let mut responder_handles = Vec::new();
+    for (key, engine, _) in &seeds {
+        let index = Arc::new(SearchEngine::new());
+        let host = Arc::new(ArtifactHost::new());
+        let federation = Arc::new(DistributedSearch::new(
+            engine.clone(),
+            Arc::clone(&index),
+            Arc::clone(&host),
+            key.clone(),
+        ));
+        assert_eq!(federation.index_and_publish(&bytes), Some(content_id));
+        responder_handles.push(spawn_responder(engine.clone(), federation, None, host));
+    }
+
+    requester.connect_bootstrap_verified().await;
+    privacy::ensure_direct_peers(&requester, &bootstrap, Duration::from_secs(5))
+        .await
+        .expect("the requester dials every seed");
+    for (_, engine, _) in &seeds {
+        assert_eq!(
+            privacy::direct_peers(engine).len(),
+            1,
+            "a seed knows only the requester before the private query"
+        );
+    }
+
+    let index = Arc::new(SearchEngine::new());
+    let host = Arc::new(ArtifactHost::new());
+    let requester_federation =
+        DistributedSearch::new(requester.clone(), index, host, requester_key);
+    let results = retrying(|| requester_federation.query_private("fresh"))
+        .await
+        .expect("fresh seeds answer a multi-hop private query");
+    assert!(
+        results.iter().any(|result| result.content_id == content_id),
+        "the private query reaches the swarm: {results:?}"
+    );
+
+    for handle in responder_handles {
+        handle.abort();
+    }
+    for (_, engine, _) in seeds {
+        engine.stop().await;
+    }
+    requester.stop().await;
+}
+
+/// A one-shot private search must dial the rest of its bootstrap list.
+///
+/// This mirrors `pwb-node --bootstrap <four seeds> --private-search`:
+/// `connect_bootstrap_verified` joins through one seed by design, and the
+/// process asks for a circuit before the next `PeerExchange` round can fill
+/// the table. Before the fix the query failed with "needs 3 direct peers,
+/// have 1"; after it, the remaining seeds are dialled and the query answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_shot_private_search_dials_all_bootstrap_peers_first() {
+    // Four live seeds, reachable and known to each other like a local set.
+    let distinct_aliases = (2..=5).all(|n| loopback_alias_is_bindable(&format!("127.0.0.{n}")));
+    let mut seeds = Vec::new();
+    for index in 0..4 {
+        let key = Keypair::generate();
+        let host = if distinct_aliases {
+            format!("127.0.0.{}", index + 2)
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let (engine, addr) = start_engine(key.clone(), &host).await;
+        seeds.push((key, engine, addr));
+    }
+    for (key, engine, _) in &seeds {
+        for (other_key, other_engine, other_addr) in &seeds {
+            if other_key.public != key.public {
+                engine
+                    .connect_to(*other_addr, other_engine.public_key())
+                    .unwrap();
+            }
+        }
+    }
+
+    // The requester boots with all four in bootstrap, exactly like the CLI.
+    let bootstrap: Vec<BootstrapPeer> = seeds
+        .iter()
+        .map(|(key, _, addr)| BootstrapPeer {
+            address: *addr,
+            public_key: key.public,
+        })
+        .collect();
+    let requester_key = Keypair::generate();
+    let requester = NodeEngine::new(NodeConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        keypair: requester_key.clone(),
+        bootstrap_peers: bootstrap.clone(),
+        stun_server: None,
+        max_peers: 32,
+        heartbeat_interval: Duration::from_secs(30),
+    });
+    requester.start().await.expect("engine start");
+
+    // Every seed answers private shard queries for the same document.
+    let bytes = bundle_bytes(
+        "bootstrap private search",
+        "bootstrap reached through the swarm",
+    );
+    let content_id = ContentId::compute(&bytes);
+    let mut responder_handles = Vec::new();
+    for (key, engine, _) in &seeds {
+        let index = Arc::new(SearchEngine::new());
+        let host = Arc::new(ArtifactHost::new());
+        let federation = Arc::new(DistributedSearch::new(
+            engine.clone(),
+            Arc::clone(&index),
+            Arc::clone(&host),
+            key.clone(),
+        ));
+        assert_eq!(
+            federation.index_and_publish(&bytes),
+            Some(content_id),
+            "the seed indexes the test document"
+        );
+        responder_handles.push(spawn_responder(engine.clone(), federation, None, host));
+    }
+
+    // The old one-seed join leaves too small a table for a circuit.
+    let joined = requester.connect_bootstrap_verified().await;
+    assert_eq!(joined.len(), 1, "the join path dials one seed");
+    assert!(
+        privacy::direct_peers(&requester).len() < privacy::MIN_ONION_HOPS,
+        "the table is short before the private search waits"
+    );
+
+    // The fix: reach the count the private query needs before giving up.
+    let available = privacy::ensure_direct_peers(&requester, &bootstrap, Duration::from_secs(5))
+        .await
+        .expect("all four reachable seeds give enough direct peers");
+    assert!(
+        available >= privacy::MIN_ONION_HOPS,
+        "a circuit can be built (have {available})"
+    );
+
+    let index = Arc::new(SearchEngine::new());
+    let host = Arc::new(ArtifactHost::new());
+    let requester_federation =
+        DistributedSearch::new(requester.clone(), index, host, requester_key);
+    let results = retrying(|| requester_federation.query_private("bootstrap"))
+        .await
+        .expect("the dialled seeds answer through onion circuits");
+    assert!(
+        results.iter().any(|result| result.content_id == content_id),
+        "the private query reaches the swarm: {results:?}"
+    );
+
+    for handle in responder_handles {
+        handle.abort();
+    }
+    for (_, engine, _) in seeds {
         engine.stop().await;
     }
     requester.stop().await;
