@@ -123,6 +123,8 @@ PlainWeb is built by the people on this list.
 - project lead
 2. **[developmental-suffering](https://github.com/developmental-suffering)**
 - first contributor
+3. **[askadityapandey](https://github.com/askadityapandey)**
+- stylesheet source-order fix
 
 Want to be on it? Read [CONTRIBUTING.md](CONTRIBUTING.md) and open a PR — or
 run a seed and publish its join descriptor, as described at the top of this
