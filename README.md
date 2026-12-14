@@ -1,3 +1,5 @@
+[![plainprince/pwb repository activity](https://gitstock.org/plainprince/pwb/badge.webp)](https://gitstock.org/plainprince/pwb)
+
 # pwb — PlainWeb
 
 A serverless web with search built into the network and optional identifiability.
