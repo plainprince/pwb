@@ -125,6 +125,8 @@ PlainWeb is built by the people on this list.
 - first contributor
 3. **[askadityapandey](https://github.com/askadityapandey)**
 - stylesheet source-order fix
+4. **[shiwng](https://github.com/shiwng)**
+- SymbolTable tests for pwb-core: interning, roundtrip, truncated decode
 
 Want to be on it? Read [CONTRIBUTING.md](CONTRIBUTING.md) and open a PR — or
 run a seed and publish its join descriptor, as described at the top of this
