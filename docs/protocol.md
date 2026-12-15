@@ -110,19 +110,23 @@ NodeEngine binds a UDP socket and runs four loops:
 
 ### Envelope and fragmentation
 
-Every datagram is `header (70 bytes) | Ed25519 signature (64) | payload`.
-The header carries magic/version `PWBNET01`, fragmentation fields (index,
+Every datagram is `header (114 bytes) | Ed25519 signature (64 bytes) | ciphertext`,
+where the ciphertext is the encrypted payload plus a 16-byte ChaCha20-Poly1305
+tag. The header carries magic/version `PWBNET02`, fragmentation fields (index,
 count, total length), a monotonically increasing per-sender sequence number,
-a unix timestamp, and the sender's Ed25519 public key. The signature covers
-the header and the payload, so sender identity, sequence, and contents are all
-authenticated. Receivers attribute messages to that key (never to an identity
-field inside the JSON payload) and reject unsigned variants whose embedded
-sender/publisher/owner field disagrees with it.
+a unix timestamp, the sender's Ed25519 public key, the per-datagram ephemeral
+X25519 public key, and the ChaCha20-Poly1305 nonce. The signature covers the
+header and the ciphertext, so sender identity, sequence, timestamp, ephemeral
+key, nonce, and contents are all authenticated. Receivers attribute messages to
+that key (never to an identity field inside the JSON payload) and reject
+unsigned variants whose embedded sender/publisher/owner field disagrees with
+it.
 
 Replay protection is a per-sender 64-sequence sliding window. Messages larger
 than one datagram are split into chunks of at most
-`1200 − 134 = 1066` payload bytes and reassembled with bounded state:
-4 MiB per message, 4096 fragments, 30 s reassembly TTL, 8 MiB global budget.
+`1200 − 194 = 1006` plaintext payload bytes (114-byte header, 64-byte
+signature, 16-byte tag) and reassembled with bounded state: 4 MiB per message,
+`MAX_FRAGMENTS` (4170) fragments, 30 s reassembly TTL, 8 MiB global budget.
 Timestamps more than 10 minutes in the future are rejected; old timestamps are
 not, because the sequence window already rejects replays.
 

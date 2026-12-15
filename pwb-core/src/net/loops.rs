@@ -2022,6 +2022,87 @@ mod tests {
         assert!(cache.accept(&[3u8; CELL_SIZE], now));
         assert_eq!(cache.seen.len(), 2);
     }
+
+    /// Regression: a relay must refuse a cell that names a next hop it has
+    /// never learned. Today `handle_onion_datagram` returns no error and
+    /// accepts the cell into the 2 s `pending_forwards` hold buffer, then only
+    /// logs a drop through `warn_dropped_forward`. Ignored until the relay
+    /// refuses unknown next hops at intake with a reported error.
+    #[ignore = "reproduces open bug: relay holds a cell for an unknown next hop instead of refusing it"]
+    #[test]
+    fn relay_refuses_a_cell_for_an_unknown_next_hop() {
+        use crate::crypto::Keypair;
+
+        let local_kp = Keypair::generate();
+        let local_dh = DhKeypair::from_ed25519(&local_kp);
+        let known_kp = Keypair::generate();
+        let known_addr: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let unknown = DhKeypair::generate().public;
+        let exit = DhKeypair::generate().public;
+
+        // The relay knows one authenticated peer; the cell's next hop is not it.
+        let mut peers = HashMap::new();
+        peers.insert(
+            known_kp.public,
+            PeerInfo {
+                public_key: known_kp.public,
+                last_seen: Instant::now(),
+                address: known_addr,
+                reputation: 0,
+            },
+        );
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(8);
+        let (relay_tx, mut relay_rx) = mpsc::channel(8);
+        let state = InboundState {
+            peer_table: Arc::new(Mutex::new(peers)),
+            max_peers: 16,
+            replay: Arc::new(Mutex::new(ReplayGuard::default())),
+            reassembly: Arc::new(Mutex::new(Reassembler::default())),
+            onion_replay: Mutex::new(OnionReplayCache::default()),
+            onion_assembly: Arc::new(Mutex::new(OnionAssembly::default())),
+            onion_subscribers: Arc::new(Mutex::new(Vec::new())),
+            onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
+            pending_onion_replies: Arc::new(Mutex::new(HashMap::new())),
+            pending_forwards: Mutex::new(Vec::new()),
+            relay_subscribers: Arc::new(Mutex::new(vec![relay_tx])),
+            rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),
+            outgoing_tx,
+            routing: Arc::new(Mutex::new(RoutingTable::new(NodeId::from_public_key(
+                &local_kp.public,
+            )))),
+            local_key: local_kp.public,
+            local_keypair: local_kp.clone(),
+            e2ee: Arc::new(E2eeState::default()),
+            local_dh: local_dh.clone(),
+            metrics: Arc::new(Metrics::new()),
+            relay_routes: Arc::new(Mutex::new(HashMap::new())),
+            punch_waiters: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            reliability: Arc::new(Mutex::new(
+                crate::net::reliability::ReliabilityTracker::default(),
+            )),
+        };
+
+        let path = [local_dh.public, unknown, exit];
+        let cell = OnionCell::encapsulate(b"x", &path).expect("cell builds");
+        let from: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        handle_onion_datagram(&cell.to_bytes(), from, &state);
+
+        assert!(
+            outgoing_rx.try_recv().is_err(),
+            "the cell must not be forwarded to any address"
+        );
+        assert!(
+            relay_rx.try_recv().is_err(),
+            "an unforwarded cell must not report relay work"
+        );
+        assert!(
+            state.pending_forwards.lock().unwrap().is_empty(),
+            "the relay must refuse the cell, not accept it for an unknown next hop"
+        );
+    }
 }
 
 #[cfg(test)]
