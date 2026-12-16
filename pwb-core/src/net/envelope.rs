@@ -754,6 +754,21 @@ mod tests {
     }
 
     #[test]
+    fn too_many_fragments_is_rejected() {
+        let sender = Keypair::generate();
+        let (_recipient_kp, recipient_dh) = recipient();
+        let datagrams =
+            encode_for(&sender, &recipient_dh.public, 1, 1_700_000_000, b"payload").unwrap();
+        let mut datagram = datagrams[0].clone();
+        datagram[8] = FLAG_FRAGMENTED;
+        put_u16(&mut datagram, 12, (MAX_FRAGMENTS + 1) as u16);
+        assert_eq!(
+            decode_for(&datagram, &recipient_dh, 1_700_000_000).unwrap_err(),
+            EnvelopeError::BadFraming
+        );
+    }
+
+    #[test]
     fn large_messages_fragment_and_reassemble_out_of_order() {
         let sender = Keypair::generate();
         let (_recipient_kp, recipient_dh) = recipient();
