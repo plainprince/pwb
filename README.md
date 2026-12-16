@@ -106,9 +106,9 @@ Once you are paired, talk to that peer. Open `chat.plain` in the browser: sends 
 cargo run -p pwb-node -- --connect "<link>" --chat 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --chat-via direct
 ```
 
-Every sent line is acknowledged: the page marks it ✓ when the peer
-confirms it within 8 seconds and ⚠ when nothing does, and the REPL prints
-the same outcome.
+Every sent line is acknowledged: the page marks it confirmed when the peer
+answers within 8 seconds and unconfirmed when nothing does, and the REPL
+prints the same outcome.
 
 Rooms are the public side of the same page. `chat.plain` lists them, and every node joins `lobby` by default. A post is signed by its author and flooded to the whole network through whatever peers are around: members keep the history, bystanders relay it. So anyone can read along at `chat.plain?room=lobby`, or from the daemon:
 
