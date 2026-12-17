@@ -506,7 +506,6 @@ impl NodeEngine {
                     onion_subscribers,
                     onion_request_subscribers,
                     pending_onion_replies,
-                    pending_forwards: Mutex::new(Vec::new()),
                     relay_subscribers,
                     rendezvous_subscribers,
                     outgoing_tx: onion_outgoing,

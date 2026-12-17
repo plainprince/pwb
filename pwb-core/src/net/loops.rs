@@ -265,26 +265,6 @@ impl Default for OnionReplayCache {
     }
 }
 
-/// How long a relayed cell waits for its next hop to become known.
-const PENDING_FORWARD_TTL: Duration = Duration::from_secs(2);
-/// Cells held at once for unknown next hops (128 x 512 bytes).
-const PENDING_FORWARD_CAP: usize = 128;
-
-/// A relayed cell held while its next hop is not yet in the peer table.
-///
-/// No outbound packet is sent to an unverified address: the relay only waits
-/// for normal peer discovery (a dial or a `PeerExchange`) to supply the
-/// authenticated address that the onion layer's next-hop key maps to.
-pub(super) struct PendingForward {
-    next: DhPublicKey,
-    from: SocketAddr,
-    /// The cell as received, kept for relay-credit accounting.
-    received: Vec<u8>,
-    /// The shifted cell to hand to the next hop.
-    forward: Vec<u8>,
-    queued: Instant,
-}
-
 /// Peer-table and anti-replay state shared with the receiver loop.
 pub(super) struct InboundState {
     pub peer_table: Arc<Mutex<HashMap<PublicKey, PeerInfo>>>,
@@ -296,8 +276,6 @@ pub(super) struct InboundState {
     pub onion_subscribers: OnionSubscribers,
     pub onion_request_subscribers: OnionRequestSubscribers,
     pub pending_onion_replies: PendingOnionReplies,
-    /// Cells waiting for an unknown next hop; bounded and short-lived.
-    pub pending_forwards: Mutex<Vec<PendingForward>>,
     pub relay_subscribers: RelaySubscribers,
     pub rendezvous_subscribers: RendezvousSubscribers,
     pub outgoing_tx: mpsc::Sender<OutgoingDatagram>,
@@ -775,7 +753,6 @@ pub(super) async fn receiver_loop(
                         continue;
                     }
                     state.metrics.record_onion_cell();
-                    flush_pending_forwards(&state);
                     handle_onion_datagram(&buf[..len], from, &state);
                     continue;
                 }
@@ -988,9 +965,8 @@ pub(super) async fn receiver_loop(
                 let _ = sender.try_send((message.from, message.sender, decoded));
             }
             _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                // Retry held cells even when the socket is quiet, so a peer
-                // learned through PeerExchange releases them within a tick.
-                flush_pending_forwards(&state);
+                // Small sleep so the running flag is checked when the socket
+                // is quiet.
             }
         }
     }
@@ -1082,10 +1058,9 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
                 return;
             };
             let Some(addr) = resolve_onion_address(state, &next) else {
-                // A young swarm may not have gossiped yet. Hold the cell for
-                // a short, bounded window instead of dropping it, and retry
-                // once the next hop has an authenticated address.
-                hold_pending_forward(state, next, from, datagram, &forward);
+                // Refuse the cell at once when the next hop is not a known
+                // peer; never hold it or send to an unverified address.
+                warn_dropped_forward(&next, "is not a known peer");
                 return;
             };
             // Count the cell only once it is actually queued for the next
@@ -1202,61 +1177,7 @@ fn report_relay(state: &InboundState, from: SocketAddr, datagram: &[u8]) {
     try_deliver(&mut state.relay_subscribers.lock().unwrap(), event);
 }
 
-/// Hold a cell whose next hop has no authenticated address yet.
-///
-/// The cell is not sent anywhere: the onion layer names a relay key, not an
-/// address, so dialling an address from the cell would make the relay an
-/// open UDP proxy. A full buffer evicts its oldest entry, and the drop is
-/// reported with the next-hop key.
-fn hold_pending_forward(
-    state: &InboundState,
-    next: DhPublicKey,
-    from: SocketAddr,
-    received: &[u8],
-    forward: &OnionCell,
-) {
-    let mut pending = state.pending_forwards.lock().unwrap();
-    if pending.len() >= PENDING_FORWARD_CAP {
-        let evicted = pending.remove(0);
-        warn_dropped_forward(&evicted.next, "was evicted because the hold buffer is full");
-    }
-    pending.push(PendingForward {
-        next,
-        from,
-        received: received.to_vec(),
-        forward: forward.to_bytes().to_vec(),
-        queued: Instant::now(),
-    });
-}
-
-/// Retry held cells whose next hop is known now; expire the rest.
-fn flush_pending_forwards(state: &InboundState) {
-    let mut pending = state.pending_forwards.lock().unwrap();
-    if pending.is_empty() {
-        return;
-    }
-    let now = Instant::now();
-    let mut keep = Vec::with_capacity(pending.len());
-    for item in pending.drain(..) {
-        let Some(addr) = resolve_onion_address(state, &item.next) else {
-            if now.saturating_duration_since(item.queued) >= PENDING_FORWARD_TTL {
-                warn_dropped_forward(&item.next, "is still not a known peer after 2.0s");
-            } else {
-                keep.push(item);
-            }
-            continue;
-        };
-        if state.outgoing_tx.try_send((addr, item.forward)).is_err() {
-            state.metrics.record_send_queue_drop();
-            continue;
-        }
-        state.metrics.record_onion_relayed();
-        report_relay(state, item.from, &item.received);
-    }
-    *pending = keep;
-}
-
-/// Report a held cell that could not be forwarded, naming the next hop and
+/// Report a refused cell that could not be forwarded, naming the next hop and
 /// the reason. Rate-limited to one line per second so a burst cannot flood
 /// the log with an attacker-chosen key.
 fn warn_dropped_forward(next: &DhPublicKey, reason: &str) {
@@ -1273,8 +1194,8 @@ fn warn_dropped_forward(next: &DhPublicKey, reason: &str) {
 }
 
 /// Map a peeled next-hop onion key to the authenticated peer address it was
-/// last seen at. Unregistered relays are never guessed at: the caller holds
-/// the cell briefly and reports the drop if no address appears.
+/// last seen at. Unregistered relays are never guessed at: the caller refuses
+/// the cell if no address is known.
 fn resolve_onion_address(state: &InboundState, next: &DhPublicKey) -> Option<SocketAddr> {
     let table = state.peer_table.lock().unwrap();
     table
@@ -2023,12 +1944,8 @@ mod tests {
         assert_eq!(cache.seen.len(), 2);
     }
 
-    /// Regression: a relay must refuse a cell that names a next hop it has
-    /// never learned. Today `handle_onion_datagram` returns no error and
-    /// accepts the cell into the 2 s `pending_forwards` hold buffer, then only
-    /// logs a drop through `warn_dropped_forward`. Ignored until the relay
-    /// refuses unknown next hops at intake with a reported error.
-    #[ignore = "reproduces open bug: relay holds a cell for an unknown next hop instead of refusing it"]
+    /// Regression: a relay must refuse at once a cell that names a next hop it
+    /// has never learned, without holding it or reporting relay work.
     #[test]
     fn relay_refuses_a_cell_for_an_unknown_next_hop() {
         use crate::crypto::Keypair;
@@ -2064,7 +1981,6 @@ mod tests {
             onion_subscribers: Arc::new(Mutex::new(Vec::new())),
             onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
             pending_onion_replies: Arc::new(Mutex::new(HashMap::new())),
-            pending_forwards: Mutex::new(Vec::new()),
             relay_subscribers: Arc::new(Mutex::new(vec![relay_tx])),
             rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),
             outgoing_tx,
@@ -2097,10 +2013,6 @@ mod tests {
         assert!(
             relay_rx.try_recv().is_err(),
             "an unforwarded cell must not report relay work"
-        );
-        assert!(
-            state.pending_forwards.lock().unwrap().is_empty(),
-            "the relay must refuse the cell, not accept it for an unknown next hop"
         );
     }
 }

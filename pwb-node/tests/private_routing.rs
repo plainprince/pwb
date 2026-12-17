@@ -312,7 +312,7 @@ async fn private_search_fetch_and_domain_resolution_use_onion_circuits() {
 /// know each other. Every relay used to drop the cell for its unknown next
 /// hop, so the query failed with "no shard node answered" until a gossip
 /// round ran. The private query now announces the requester's peer table
-/// first, and a held cell is retried when the next hop becomes known.
+/// first, so relays know each other before the first cell arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fresh_swarm_without_gossip_answers_a_private_query() {
     let distinct_aliases = (2..=5).all(|n| loopback_alias_is_bindable(&format!("127.0.0.{n}")));
