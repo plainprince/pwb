@@ -308,6 +308,7 @@ pub fn is_download_target(url: &str) -> bool {
     // `mysite.pwb` or `search.plain` stays a page lookup.
     let path = Path::new(path_text);
     let looks_like_path = url.starts_with("file.pwb/")
+        || url.starts_with("plain://file.pwb/")
         || url.starts_with("file://")
         || path.is_absolute()
         || path_text.starts_with("./")
@@ -479,6 +480,12 @@ mod tests {
         let download = download_target(&format!("file.pwb/{}", pdf.display())).expect("pdf");
         assert_eq!(download.name, "report.pdf");
         assert!(is_download_target(&format!("file.pwb/{}", pdf.display())));
+        assert!(is_download_target(&format!(
+            "plain://file.pwb/{}",
+            pdf.display()
+        )));
+        assert!(is_download_target("plain://file.pwb/photo.png"));
+        assert!(!is_download_target("plain://file.pwb/site.pwb"));
         assert!(!is_download_target(&format!(
             "file.pwb/{}.pwb",
             pdf.with_extension("pwb").display()
