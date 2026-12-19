@@ -1201,12 +1201,21 @@ impl DistributedSearch {
         // pair the two by timing. The periodic exchange covers later joiners.
         if !self.announced_for_private.swap(true, Ordering::Relaxed) {
             self.engine.announce_peer_table_now(self.keypair.public);
+            // The announcement is signed by this node: do not let the first
+            // query follow it at once.
+            let pause = 500 + rand::random::<u64>() % 1500;
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
         }
         let terms = search::tokenize(query);
         let mut postings = Vec::new();
         let mut receipts = Vec::new();
         let mut shards_expected = 0;
         let mut shards_answered = 0;
+        for term in &terms {
+            let shard = self.responsible_nodes(&search::shard_id(term));
+            let exits: Vec<PublicKey> = shard.into_iter().map(|(key, _)| key).collect();
+            self.engine.reserve_onion_exits(&exits);
+        }
         for term in &terms {
             let outcome = self.query_term_private(term).await?;
             postings.extend(outcome.postings);
@@ -1401,6 +1410,7 @@ impl DistributedSearch {
         }
         peers.shuffle(&mut rand::thread_rng());
         peers.truncate(MAX_PRIVATE_FETCH_PEERS);
+        self.engine.reserve_onion_exits(&peers);
         let requested = *content_id;
 
         // Phase 0: ask every candidate for a zero-length range. The reply is a

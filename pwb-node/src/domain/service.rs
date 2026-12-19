@@ -907,6 +907,7 @@ impl DomainService {
         }
         peers.shuffle(&mut rand::thread_rng());
         peers.truncate(4);
+        self.engine.reserve_onion_exits(&peers);
 
         let mut tasks = JoinSet::new();
         for exit in peers {

@@ -285,8 +285,13 @@ async fn punch_signals_are_only_taken_from_a_rendezvous_this_node_asked() {
         .await
         .expect("seed answers");
     assert!(
+        !probes(&seed, &node, &peer.key).await,
+        "dialling a peer must not let it start probes"
+    );
+    node.engine.trust_rendezvous(seed.key.public);
+    assert!(
         probes(&seed, &node, &peer.key).await,
-        "a dialled rendezvous must still be able to start a punch"
+        "a chosen rendezvous must be able to start a punch"
     );
 }
 
@@ -300,6 +305,7 @@ async fn hole_punching_through_a_rendezvous_still_works() {
             .dial(seed.addr, seed.key.public, Duration::from_secs(2))
             .await
             .expect("joins through the seed");
+        node.engine.trust_rendezvous(seed.key.public);
     }
     // Only already-known peers are probed.
     target.knows(&requester);
@@ -322,6 +328,186 @@ async fn cells_at(socket: &UdpSocket) -> usize {
         }
     }
     count
+}
+
+/// Answer the exit's challenge as any engine does.
+async fn echo_probe(socket: &UdpSocket, key: &Keypair) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let (len, from) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .expect("a challenge arrives")
+            .unwrap();
+        if let Some((_, nonce)) = decode_punch_probe(&buf[..len]) {
+            let echo = encode_punch_probe(key, nonce);
+            socket.send_to(&echo, from).await.unwrap();
+            return;
+        }
+    }
+}
+
+/// Send `exit` a request with a return path, as its previous hop `socket`.
+async fn inject_request(exit: &Node, socket: &UdpSocket, id: u8, first_hop: SocketAddr) {
+    let hop = |key: &Keypair| DhPublicKey::from_ed25519(&key.public).unwrap();
+    let return_path = OnionReturnPath {
+        first_hop,
+        path: (0..3).map(|_| hop(&Keypair::generate())).collect(),
+    };
+    let requester = Keypair::generate();
+    let message = serde_json::to_vec(&query(&requester)).unwrap();
+    let chunks = onion_transport::encode_message_with(
+        &requester,
+        OnionKind::Request,
+        [id; 16],
+        Some(&return_path),
+        &message,
+    )
+    .unwrap();
+    // Peel as the two earlier relays would.
+    let relays = [DhKeypair::generate(), DhKeypair::generate()];
+    let outbound = [relays[0].public, relays[1].public, exit.dh()];
+    for chunk in chunks {
+        let mut cell = OnionCell::encapsulate(&chunk, &outbound).unwrap();
+        for relay in &relays {
+            cell = cell.peel(relay).unwrap().unwrap().forward.unwrap();
+        }
+        socket.send_to(&cell.to_bytes(), exit.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A forged source gets a probe or two, never the reply.
+#[tokio::test]
+async fn an_unproven_previous_hop_is_not_sent_a_reply() {
+    let exit = Node::start().await;
+    let mut requests = exit.engine.subscribe_onion_requests();
+    let victim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    inject_request(&exit, &victim, 1, victim.local_addr().unwrap()).await;
+
+    let mut buf = [0u8; 2048];
+    let mut received = 0usize;
+    let mut guessed = false;
+    while let Ok(Ok((len, _))) =
+        tokio::time::timeout(Duration::from_millis(500), victim.recv_from(&mut buf)).await
+    {
+        received += len;
+        // Echoing the wrong nonce proves nothing.
+        if let Some((_, nonce)) = decode_punch_probe(&buf[..len]).filter(|_| !guessed) {
+            guessed = true;
+            let wrong = encode_punch_probe(&Keypair::generate(), nonce ^ 1);
+            victim.send_to(&wrong, exit.addr).await.unwrap();
+        }
+        assert!(
+            received < 2048,
+            "an unproven source was sent {received} bytes"
+        );
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "a request from an unproven hop was delivered"
+    );
+}
+
+/// The next message a raw socket is sent, skipping delivery acks.
+async fn next_message(socket: &UdpSocket, dh: &DhKeypair) -> NetworkMessage {
+    let mut buf = [0u8; 65535];
+    loop {
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .expect("the relay answers")
+            .unwrap();
+        let now = crate::discovery::unix_time();
+        let envelope = envelope::decode_for(&buf[..len], dh, now).unwrap();
+        match serde_json::from_slice::<NetworkMessage>(&envelope.payload).unwrap() {
+            NetworkMessage::Ack { .. } => continue,
+            message => return message,
+        }
+    }
+}
+
+/// A relay stores nothing for an address until its owner answers there.
+#[tokio::test]
+async fn a_return_key_needs_an_answer_from_its_address() {
+    let relay = Node::start().await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = Keypair::generate();
+    let dh = DhKeypair::from_ed25519(&peer);
+    let register = serde_json::to_vec(&NetworkMessage::ReturnKeyRegister {
+        return_key: [7; 32],
+        ttl_secs: 30,
+    })
+    .unwrap();
+    let mut seq = 0;
+    let mut send = |bytes: Vec<u8>| {
+        seq += 1;
+        let now = crate::discovery::unix_time();
+        envelope::encode_for(&peer, &relay.dh(), seq, now, &bytes).unwrap()
+    };
+    for datagram in send(register.clone()) {
+        socket.send_to(&datagram, relay.addr).await.unwrap();
+    }
+    let NetworkMessage::Ping { nonce } = next_message(&socket, &dh).await else {
+        panic!("a key was accepted from an unproven address");
+    };
+    let pong = serde_json::to_vec(&NetworkMessage::Pong { nonce }).unwrap();
+    for datagram in send(pong) {
+        socket.send_to(&datagram, relay.addr).await.unwrap();
+    }
+    // Heartbeat pings may arrive first.
+    let ack = loop {
+        match next_message(&socket, &dh).await {
+            NetworkMessage::Ping { .. } => continue,
+            message => break message,
+        }
+    };
+    assert_eq!(
+        ack,
+        NetworkMessage::ReturnKeyAck {
+            return_key: [7; 32],
+            accepted: true
+        }
+    );
+}
+
+/// An exit of one request in a fan-out must not be the entry of another.
+#[tokio::test]
+async fn reserved_exits_are_not_used_as_entries() {
+    let (origin, [a, b, c]) = mesh().await;
+    let d = Node::start().await;
+    origin.knows(&d);
+    for other in [&a, &b, &c] {
+        d.knows(other);
+        other.knows(&d);
+    }
+    origin
+        .engine
+        .reserve_onion_exits(&[b.key.public, c.key.public]);
+    let mut exit = c.engine.subscribe_onion_requests();
+    let (request, _, waiter) = request(&origin, vec![b.dh(), a.dh(), c.dh()], &mut exit).await;
+    // The return path ends `.., entry, one-time key`.
+    let hops = &request.return_path.as_ref().unwrap().path;
+    let entry = hops[hops.len() - 2];
+    assert!(entry != b.dh() && entry != c.dh(), "an exit was the entry");
+    c.engine.send_onion_reply(&request, &answer()).unwrap();
+    assert_eq!(waiter.await.unwrap().unwrap(), answer());
+}
+
+/// An engine never answers its own probe coming back, so two engines cannot
+/// echo each other without end.
+#[tokio::test]
+async fn an_echoed_probe_is_not_answered() {
+    let node = Node::start().await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    inject_request(&node, &socket, 2, socket.local_addr().unwrap()).await;
+    let mut buf = [0u8; 2048];
+    let (len, _) = socket.recv_from(&mut buf).await.unwrap();
+    let (_, nonce) = decode_punch_probe(&buf[..len]).expect("a challenge");
+    // Returned from another address, it is neither a proof nor a new probe.
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo = encode_punch_probe(&Keypair::generate(), nonce);
+    other.send_to(&echo, node.addr).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_millis(500), other.recv_from(&mut buf)).await;
+    assert!(answer.is_err(), "a node answered its own nonce");
 }
 
 /// F14: a requester names any address it likes as the first return relay. The
@@ -374,6 +560,9 @@ async fn the_exit_never_replies_to_an_address_the_requester_chose() {
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if !planted {
+            echo_probe(&previous_hop, &Keypair::generate()).await;
         }
         let request = tokio::time::timeout(Duration::from_secs(3), requests.recv())
             .await

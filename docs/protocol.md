@@ -110,20 +110,56 @@ ReturnKeyAck      { return_key: [u8; 32], accepted: bool }  entry -> originator
   maps the key to the datagram's source address.
 - The entry forwards a `FORWARD` cell naming a registered key to that address.
   Known peers are resolved first.
-- Lifetime is capped at 60 s. At most 256 keys per peer (the peer's oldest is
-  dropped) and 4096 in total (further keys are refused). A key cannot be
-  re-registered by another peer.
+- The entry registers nothing for an address until the peer has answered a
+  `Ping` there (`Pong` with the same nonce, remembered for 10 minutes).
+- Lifetime is capped at 60 s. At most 256 keys per peer and 256 per source
+  (IPv4 address or IPv6 /64), each dropping its own oldest. At 4096 in total the
+  oldest key of the source holding the most is dropped, so a new requester is
+  not refused. A key cannot be re-registered by another peer.
 - The originator resends every 400 ms for up to 1.5 s. With no acceptance it
   tries another entry relay, keeping the exit, and after three entries fails
   with `ReturnKeyUnacknowledged`. No request cell is sent unacknowledged.
 
 Both variants are additive JSON (no wire-version bump), and `PON4` framing is
-unchanged. **Compatibility:** exit and middle relays need no change. An entry
-relay that predates these messages ignores them, so an upgraded originator does
-not use it as an entry; a swarm with no upgraded relay cannot serve its private
-lookups or onion chat until one upgrades. An older originator still works
-through upgraded relays but still names its long-term key. The reply is only
-accepted on the one-time key, from the entry relay's address.
+unchanged. The reply is only accepted on the one-time key, from the entry
+relay's address.
+
+#### Proof of the previous hop
+
+Before an exit delivers a request that carries a return path, the hop that
+handed it over must echo a punch probe (§9) whose nonce only that exit can
+make. Without the echo nothing but two 113-byte probes is sent to the address,
+and the proof is remembered for 10 minutes. The echo shows that a PlainWeb node
+listens there, not that it sent the request.
+
+#### Choosing the entry
+
+The entry learns the originator's identity, so an originator reuses one entry
+relay for up to 10 minutes and does not enter through a relay it used (or, in a
+fan-out, is about to use) as an exit in the last 60 s. `send_onion_request` may
+therefore replace the first hop of the path it is given; the exit is never
+changed. A swarm with no relay to spare keeps the given path.
+
+#### Compatibility
+
+**Upgrade seeds and relays first, then clients.**
+
+- Exit and middle relays need no change for return keys. An entry relay that
+  predates `ReturnKeyRegister` ignores it, so an upgraded originator cannot use
+  it as an entry. A swarm with no upgraded relay cannot serve an upgraded
+  client's private lookups or onion chat: they fail with
+  `ReturnKeyUnacknowledged`.
+- Chat's `Auto` route falls back to the direct transport only when no circuit
+  can be **selected** (too few peers). When a circuit is selected but no entry
+  acknowledges the key, the message is not delivered and is **not** sent
+  directly.
+- Older originators work through upgraded relays (they answer the `Ping` and the
+  probe as any engine does) but still name their long-term key.
+- An upgraded exit needs a previous hop that echoes punch probes. Every release
+  with hole punching (§9) does; one older than that receives no replies.
+- The first return relay's address is written as `0.0.0.0:0` when it is private
+  or loopback and the exit's address is public. An older exit replies to the
+  address written there, and could not have reached such a local one.
 
 `pwb-node
 --private-search` uses this circuit for `search.plain` queries, and the node
@@ -537,14 +573,18 @@ behind symmetric NAT or CGNAT communicate:
 - **Rendezvous hole punching.** A peer sends `PunchRequest { target }` to a
   connected rendezvous. The rendezvous answers each side with `PunchSignal`
   carrying the other side's observed source address. A signal is honoured only
-  from a rendezvous the node asked for that target within 10 s, or one it
-  dialled itself or configured as a bootstrap peer (the target asks nothing),
-  and only for an address the rendezvous could have observed. Both sides emit
-  signed
-  113-byte probe datagrams (`PWBPUNCH1 || nonce || key || signature`) so their
-  NAT mappings open, then prove the path with a normal `Ping`/`Pong`. Probes
-  are per-source rate-limited and always answered with a same-size probe, so
-  they cannot be used to amplify traffic. Only already-known peers are probed.
+  from a rendezvous the node asked for that target within 10 s, a configured
+  bootstrap peer, or one named with `NodeEngine::trust_rendezvous` (the target
+  asks nothing), and only for an address the rendezvous could have observed.
+  Dialling a peer does not make it a rendezvous, so peers joined only through
+  connection links or remembered addresses cannot start a punch toward this
+  node. At most 4 signals per target host and 32 in total are acted on per
+  10 s. Both sides emit signed 113-byte probe datagrams
+  (`PWBPUNCH1 || nonce || key || signature`) so their NAT mappings open, then
+  prove the path with a normal `Ping`/`Pong`. Inbound probes are per-source
+  rate-limited and answered with a same-size probe, except a node's own nonce
+  coming back, which is never answered (upgraded nodes). Only already-known
+  peers are probed.
 - **One-hop relay fallback.** `RelayDeliver { origin, origin_addr, target,
   datagrams }` wraps the originator's normal signed and encrypted envelopes
   inside a message addressed to a direct relay. The relay re-signs only the
