@@ -31,6 +31,7 @@ use super::onion_transport::{
 };
 use super::punch::PunchTrust;
 use super::return_keys::{ReturnKeys, ReturnRegistry};
+use super::stream::{client_accepts, gateway_accepts, is_stream_addr, StreamFrame, StreamHub};
 
 /// Application-level listener for inbound, already-authenticated messages.
 pub(super) type MessageSink = mpsc::Sender<(SocketAddr, NetworkMessage)>;
@@ -61,6 +62,10 @@ pub(super) type RendezvousSink = mpsc::Sender<RendezvousEvent>;
 
 /// The set of registered rendezvous-event listeners.
 pub(super) type RendezvousSubscribers = Arc<Mutex<Vec<RendezvousSink>>>;
+
+/// Routes to peers that are only reachable through a relay and are kept out
+/// of the peer table; beyond this an older one is forgotten.
+const MAX_HIDDEN_ROUTES: usize = 4096;
 
 /// Sustained authenticated messages accepted per peer per second.
 const PEER_MESSAGE_RATE: f64 = 128.0;
@@ -266,6 +271,10 @@ impl Default for OnionReplayCache {
 
 /// Peer-table and anti-replay state shared with the receiver loop.
 pub(super) struct InboundState {
+    /// A private engine: everything arrives from a gateway.
+    pub private: bool,
+    /// Reassembly for stream traffic, so clients cannot evict UDP's.
+    pub stream_reassembly: Mutex<Reassembler>,
     pub peer_table: Arc<Mutex<HashMap<PublicKey, PeerInfo>>>,
     pub max_peers: usize,
     pub replay: Arc<Mutex<ReplayGuard>>,
@@ -307,6 +316,7 @@ pub(super) struct HandlerState {
     /// a reply for a relayed peer.
     pub advertised_addr: SocketAddr,
     pub(super) punch_trust: Arc<Mutex<PunchTrust>>,
+    pub(super) hub: Arc<StreamHub>,
 }
 
 /// Borrowed view of [`HandlerState`] for one message.
@@ -319,6 +329,7 @@ struct ProcessContext<'a> {
     relay_routes: &'a Arc<Mutex<HashMap<PublicKey, PublicKey>>>,
     advertised_addr: SocketAddr,
     pub(super) punch_trust: &'a Arc<Mutex<PunchTrust>>,
+    hub: &'a StreamHub,
 }
 
 /// Internal message handler loop.
@@ -337,6 +348,7 @@ pub(super) async fn message_handler_loop(
         relay_routes,
         advertised_addr,
         punch_trust,
+        hub,
     } = state;
     let context = ProcessContext {
         peer_table: &peer_table,
@@ -347,6 +359,7 @@ pub(super) async fn message_handler_loop(
         relay_routes: &relay_routes,
         advertised_addr,
         punch_trust: &punch_trust,
+        hub: &hub,
     };
     while *running.lock().unwrap() {
         tokio::select! {
@@ -620,8 +633,9 @@ fn send_ack(
 /// Outgoing sender loop: dequeues `(SocketAddr, Vec<u8>)` datagrams and
 /// transmits them over the bound UDP socket. Runs until `running` is false.
 pub(super) async fn sender_loop(
-    socket: Arc<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
     mut receiver: mpsc::Receiver<OutgoingDatagram>,
+    hub: Arc<StreamHub>,
     running: Arc<Mutex<bool>>,
     metrics: Arc<Metrics>,
 ) {
@@ -638,11 +652,25 @@ pub(super) async fn sender_loop(
     // The bound socket's family decides how destinations are written: an
     // IPv6 (including dual-stack `[::]`) socket must address IPv4 peers
     // v4-mapped. Resolve it once instead of per datagram.
-    let local = socket.local_addr().ok();
+    let local = socket.as_ref().and_then(|socket| socket.local_addr().ok());
     let mut sent_since_pause = 0usize;
     while *running.lock().unwrap() {
         tokio::select! {
             Some((addr, bytes)) = receiver.recv() => {
+                // Stream endpoints go to their connection; without a socket
+                // (a private engine) everything else is dropped.
+                if is_stream_addr(&addr) {
+                    let len = bytes.len();
+                    if hub.send(&addr, bytes) {
+                        metrics.record_datagram_sent(len);
+                    } else {
+                        metrics.record_send_queue_drop();
+                    }
+                    continue;
+                }
+                let Some(socket) = &socket else {
+                    continue;
+                };
                 let dest = match local {
                     Some(local) => map_dest_for(addr, local),
                     None => addr,
@@ -686,6 +714,27 @@ fn warn_clock_skew() {
     }
 }
 
+/// The limiters owned by the receiver loop.
+struct Limiters {
+    peers: PeerRateLimiter,
+    cells: OnionRateLimiter,
+    /// Hole-punch probes are unauthenticated until decoded, so they get a
+    /// separate per-source budget; the reply is always a same-size probe to
+    /// the source address, so there is no amplification.
+    probes: TokenBuckets<IpAddr>,
+}
+
+/// The next UDP datagram, or never for an engine without a socket.
+async fn recv_udp(
+    socket: Option<&UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Inbound receiver loop: reads UDP datagrams, verifies their envelope
 /// signature, attributes them to the signing key, reassembles fragments,
 /// rejects replays, and enqueues the decoded message for the handler loop.
@@ -694,307 +743,30 @@ fn warn_clock_skew() {
 /// signed by the key it claims to come from, so a LAN or on-path attacker
 /// cannot inject messages attributed to someone else.
 pub(super) async fn receiver_loop(
-    socket: Arc<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
+    mut streams: mpsc::Receiver<StreamFrame>,
     sender: mpsc::Sender<(SocketAddr, PublicKey, NetworkMessage)>,
     running: Arc<Mutex<bool>>,
     state: InboundState,
 ) {
     let mut buf = [0u8; 65535];
-    let mut limiter = PeerRateLimiter::default();
-    let mut cell_limiter = OnionRateLimiter::default();
-    // Hole-punch probes are unauthenticated until decoded, so they get a
-    // separate per-source budget; the reply is always a same-size probe to the
-    // source address, so there is no amplification.
-    let mut probe_limiter = TokenBuckets::<IpAddr>::new(32.0, 128.0, RATE_TRACKED_KEYS);
+    let mut limits = Limiters {
+        peers: PeerRateLimiter::default(),
+        cells: OnionRateLimiter::default(),
+        probes: TokenBuckets::new(32.0, 128.0, RATE_TRACKED_KEYS),
+    };
     while *running.lock().unwrap() {
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
-                let (len, from) = match result {
-                    Ok((len, from)) => (len, unmap_source(from)),
-                    // Transient socket error; keep listening.
-                    Err(_) => continue,
-                };
-                state.metrics.record_datagram_received(len);
-
-                if len == 113 && buf.starts_with(PUNCH_MAGIC) {
-                    if !probe_limiter.accept(&from.ip(), Instant::now()) {
-                        continue;
-                    }
-                    if let Some((sender, nonce)) = decode_punch_probe(&buf[..len]) {
-                        if sender != state.local_key {
-                            let reply =
-                                encode_punch_probe(&state.local_keypair, nonce);
-                            let _ = state.outgoing_tx.try_send((from, reply));
-                            if let Some(waiter) = state
-                                .punch_waiters
-                                .lock()
-                                .unwrap()
-                                .get(&sender)
-                                .cloned()
-                            {
-                                let _ = waiter.try_send(from);
-                            }
-                        }
-                    }
-                    continue;
+            result = recv_udp(socket.as_deref(), &mut buf) => {
+                // A transient socket error: keep listening.
+                if let Ok((len, from)) = result {
+                    let from = unmap_source(from);
+                    handle_datagram(&buf[..len], from, None, &state, &sender, &mut limits);
                 }
-
-                // Onion cells share the socket but not the envelope format:
-                // they are recognised by their fixed size/version byte and
-                // peeled before envelope decoding. A relay never needs to
-                // authenticate the previous hop; layer AEAD is the check.
-                if len == CELL_SIZE && buf[0] == crate::onion::ONION_VERSION {
-                    // Cells are unauthenticated until peeled, so the
-                    // authenticated peer bucket below cannot see them. Drop
-                    // over-quota cells before spending a peel on them.
-                    if !cell_limiter.accept(from.ip(), Instant::now()) {
-                        state.metrics.record_onion_rate_limited();
-                        continue;
-                    }
-                    let now = Instant::now();
-                    if !state.onion_replay.lock().unwrap().accept(&buf[..len], now) {
-                        state.metrics.record_onion_replay();
-                        continue;
-                    }
-                    state.metrics.record_onion_cell();
-                    handle_onion_datagram(&buf[..len], from, &state);
-                    continue;
-                }
-
-                // Invalid framing, bad signatures, and future-dated envelopes
-                // are dropped without reaching the rest of the node.
-                let envelope = match envelope::decode_for(&buf[..len], &state.local_dh, unix_time())
-                {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        state.metrics.record_invalid();
-                        match error {
-                            envelope::EnvelopeError::UnsupportedVersion(peer) => {
-                                warn_version_mismatch(peer)
-                            }
-                            envelope::EnvelopeError::ClockSkew => warn_clock_skew(),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                };
-                if envelope.sender == state.local_key {
-                    continue; // never process our own traffic
-                }
-
-                let Some(message) = state
-                    .reassembly
-                    .lock()
-                    .unwrap()
-                    .insert(&envelope, from, Instant::now())
-                else {
-                    continue; // fragment buffered / duplicate
-                };
-
-                if !state.replay.lock().unwrap().accept(&message.sender, message.seq) {
-                    state.metrics.record_replay();
-                    continue; // replayed message
-                }
-
-                let Ok(mut decoded) =
-                    serde_json::from_slice::<NetworkMessage>(&message.bytes)
-                else {
-                    state.metrics.record_invalid();
-                    continue;
-                };
-
-                // The identity inside the payload must be the key that signed
-                // the envelope; otherwise one peer could speak for another.
-                if !claimed_identity_matches(&decoded, &message.sender) {
-                    state.metrics.record_invalid();
-                    continue;
-                }
-                // Variants with their own signature (gossip announcements,
-                // index postings) must carry a valid one too, so a relay
-                // cannot rewrite content attributed to the publisher.
-                if !payload_signature_valid(&decoded) {
-                    state.metrics.record_invalid();
-                    continue;
-                }
-
-                // E2EE: open a sealed payload here, where the local identity
-                // and the anti-replay cache live. Everything downstream —
-                // subscribers, the handler, relay bookkeeping — sees only the
-                // inner message; a payload that will not open is dropped.
-                if matches!(decoded, NetworkMessage::Sealed { .. }) {
-                    match open_sealed(decoded, &message.sender, &state) {
-                        Some(inner) => {
-                            decoded = inner;
-                            state.metrics.record_e2ee_opened();
-                        }
-                        None => {
-                            state.metrics.record_e2ee_dropped();
-                            continue;
-                        }
-                    }
-                }
-                if !payload_well_formed(&decoded) {
-                    state.metrics.record_invalid();
-                    continue;
-                }
-
-                // Selective ACK: acks complete a pending send (RTT sample),
-                // everything else gets acked back once verified. Acks are
-                // never re-acked, so there is no storm; old peers that do
-                // not understand Ack simply never send one and the sender
-                // retransmits a few times (extra traffic, same delivery).
-                if let NetworkMessage::Ack { seq, .. } = &decoded {
-                    let rtt = state
-                        .pending
-                        .lock()
-                        .unwrap()
-                        .remove(seq)
-                        .map(|p| p.last_send.elapsed());
-                    state
-                        .reliability
-                        .lock()
-                        .unwrap()
-                        .record_success(&message.sender, rtt);
-                    state.metrics.record_ack_received();
-                    register_peer(&state, &message.sender, message.from, len as u64);
-                    continue;
-                } else {
-                    send_ack(&state, &message.sender, message.from, message.seq);
-                }
-
-                // Per-peer quota: a peer that floods valid messages is dropped
-                // here, before peer bookkeeping or application delivery.
-                if !limiter.accept(&message.sender, Instant::now()) {
-                    state.metrics.record_message_rate_limited();
-                    continue;
-                }
-
-                // A relay-delivered envelope for us is opened here, where the
-                // replay guard and fragment reassembler live. The inner
-                // datagrams are the originator's own signed envelopes, so the
-                // relay cannot read or alter them; it only supplied routing.
-                if let NetworkMessage::RelayDeliver {
-                    origin,
-                    origin_addr,
-                    target,
-                    datagrams,
-                } = &decoded
-                {
-                    if *target == state.local_key {
-                        state.metrics.record_relay_delivered();
-                        let relay = message.sender;
-                        for datagram in datagrams.iter().take(64) {
-                            let Ok(inner_envelope) =
-                                envelope::decode_for(datagram, &state.local_dh, unix_time())
-                            else {
-                                continue;
-                            };
-                            if inner_envelope.sender != *origin
-                                || inner_envelope.sender == state.local_key
-                            {
-                                continue;
-                            }
-                            let Some(inner_message) = state
-                                .reassembly
-                                .lock()
-                                .unwrap()
-                                .insert(&inner_envelope, *origin_addr, Instant::now())
-                            else {
-                                continue;
-                            };
-                            if !state
-                                .replay
-                                .lock()
-                                .unwrap()
-                                .accept(&inner_message.sender, inner_message.seq)
-                            {
-                                continue;
-                            }
-                            let Ok(mut inner) =
-                                serde_json::from_slice::<NetworkMessage>(&inner_message.bytes)
-                            else {
-                                continue;
-                            };
-                            // The originator may seal payloads end-to-end:
-                            // open them here before the shared checks below.
-                            if matches!(inner, NetworkMessage::Sealed { .. }) {
-                                let Some(opened) =
-                                    open_sealed(inner, &inner_message.sender, &state)
-                                else {
-                                    continue;
-                                };
-                                inner = opened;
-                            }
-                            if matches!(inner, NetworkMessage::RelayDeliver { .. })
-                                || !claimed_identity_matches(&inner, &inner_message.sender)
-                                || !payload_signature_valid(&inner)
-                                || !payload_well_formed(&inner)
-                            {
-                                continue;
-                            }
-                            if !limiter.accept(&inner_message.sender, Instant::now()) {
-                                state.metrics.record_message_rate_limited();
-                                continue;
-                            }
-                            state
-                                .relay_routes
-                                .lock()
-                                .unwrap()
-                                .insert(inner_message.sender, relay);
-                            register_peer_relayed(
-                                &state,
-                                &inner_message.sender,
-                                *origin_addr,
-                                datagram.len() as u64,
-                            );
-                            state.metrics.record_message_received();
-                            let _ = sender.try_send((
-                                *origin_addr,
-                                inner_message.sender,
-                                inner,
-                            ));
-                        }
-                        continue;
-                    }
-                    // Addressed elsewhere: let the handler forward it.
-                }
-
-                state.metrics.record_message_received();
-                // The whole datagram is what the newcomer cost this node in
-                // verified bytes; the join event meters exactly that.
-                register_peer(&state, &message.sender, message.from, len as u64);
-                // Return keys are handled here and only for direct datagrams:
-                // a relayed registration carries a self-declared address.
-                match decoded {
-                    NetworkMessage::ReturnKeyRegister {
-                        return_key,
-                        ttl_secs,
-                    } => {
-                        register_return_key(
-                            &state,
-                            &message.sender,
-                            message.from,
-                            return_key,
-                            ttl_secs,
-                        );
-                        continue;
-                    }
-                    NetworkMessage::ReturnKeyAck {
-                        return_key,
-                        accepted,
-                    } => {
-                        let keys = state.return_keys.lock().unwrap();
-                        if let Some(waiter) = keys.acks.get(&(message.sender, return_key)) {
-                            let _ = waiter.try_send(accepted);
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                // A slow handler drops traffic instead of growing the queue;
-                // UDP already treats loss as normal, and the per-peer bucket
-                // keeps one sender from monopolising the queue.
-                let _ = sender.try_send((message.from, message.sender, decoded));
+            }
+            Some(frame) = streams.recv() => {
+                let session = Some(&frame.key);
+                handle_datagram(&frame.datagram, frame.from, session, &state, &sender, &mut limits);
             }
             _ = tokio::time::sleep(Duration::from_millis(10)) => {
                 // Small sleep so the running flag is checked when the socket
@@ -1002,6 +774,366 @@ pub(super) async fn receiver_loop(
             }
         }
     }
+}
+
+/// Verify and dispatch one inbound datagram. `session` is the identity a
+/// stream connection is bound to, `None` for UDP.
+fn handle_datagram(
+    buf: &[u8],
+    from: SocketAddr,
+    session: Option<&PublicKey>,
+    state: &InboundState,
+    sender: &mpsc::Sender<(SocketAddr, PublicKey, NetworkMessage)>,
+    limits: &mut Limiters,
+) {
+    let len = buf.len();
+    state.metrics.record_datagram_received(len);
+    // Only a connection this engine holds may speak from a stream address,
+    // and streams carry envelopes only.
+    if session.is_none() && is_stream_addr(&from) {
+        state.metrics.record_invalid();
+        return;
+    }
+
+    if session.is_none() && len == 113 && buf.starts_with(PUNCH_MAGIC) {
+        if !limits.probes.accept(&from.ip(), Instant::now()) {
+            return;
+        }
+        if let Some((sender, nonce)) = decode_punch_probe(buf) {
+            if sender != state.local_key {
+                let reply = encode_punch_probe(&state.local_keypair, nonce);
+                let _ = state.outgoing_tx.try_send((from, reply));
+                if let Some(waiter) = state.punch_waiters.lock().unwrap().get(&sender).cloned() {
+                    let _ = waiter.try_send(from);
+                }
+            }
+        }
+        return;
+    }
+
+    // Onion cells share the socket but not the envelope format:
+    // they are recognised by their fixed size/version byte and
+    // peeled before envelope decoding. A relay never needs to
+    // authenticate the previous hop; layer AEAD is the check.
+    if session.is_none() && len == CELL_SIZE && buf[0] == crate::onion::ONION_VERSION {
+        // Cells are unauthenticated until peeled, so the
+        // authenticated peer bucket below cannot see them. Drop
+        // over-quota cells before spending a peel on them.
+        if !limits.cells.accept(from.ip(), Instant::now()) {
+            state.metrics.record_onion_rate_limited();
+            return;
+        }
+        let now = Instant::now();
+        if !state.onion_replay.lock().unwrap().accept(buf, now) {
+            state.metrics.record_onion_replay();
+            return;
+        }
+        state.metrics.record_onion_cell();
+        handle_onion_datagram(buf, from, state);
+        return;
+    }
+
+    // Invalid framing, bad signatures, and future-dated envelopes
+    // are dropped without reaching the rest of the node.
+    let envelope = match envelope::decode_for(buf, &state.local_dh, unix_time()) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            state.metrics.record_invalid();
+            match error {
+                envelope::EnvelopeError::UnsupportedVersion(peer) => warn_version_mismatch(peer),
+                envelope::EnvelopeError::ClockSkew => warn_clock_skew(),
+                _ => {}
+            }
+            return;
+        }
+    };
+    if envelope.sender == state.local_key {
+        return; // never process our own traffic
+    }
+    if session.is_some_and(|key| *key != envelope.sender) {
+        state.metrics.record_invalid();
+        return;
+    }
+
+    let reassembly = match session {
+        Some(_) => &state.stream_reassembly,
+        None => &*state.reassembly,
+    };
+    let Some(message) = reassembly
+        .lock()
+        .unwrap()
+        .insert(&envelope, from, Instant::now())
+    else {
+        return; // fragment buffered / duplicate
+    };
+
+    if !state
+        .replay
+        .lock()
+        .unwrap()
+        .accept(&message.sender, message.seq)
+    {
+        state.metrics.record_replay();
+        return; // replayed message
+    }
+
+    let Ok(mut decoded) = serde_json::from_slice::<NetworkMessage>(&message.bytes) else {
+        state.metrics.record_invalid();
+        return;
+    };
+
+    // The identity inside the payload must be the key that signed
+    // the envelope; otherwise one peer could speak for another.
+    if !claimed_identity_matches(&decoded, &message.sender) {
+        state.metrics.record_invalid();
+        return;
+    }
+    // Variants with their own signature (gossip announcements,
+    // index postings) must carry a valid one too, so a relay
+    // cannot rewrite content attributed to the publisher.
+    if !payload_signature_valid(&decoded) {
+        state.metrics.record_invalid();
+        return;
+    }
+
+    // E2EE: open a sealed payload here, where the local identity
+    // and the anti-replay cache live. Everything downstream —
+    // subscribers, the handler, relay bookkeeping — sees only the
+    // inner message; a payload that will not open is dropped.
+    if matches!(decoded, NetworkMessage::Sealed { .. }) {
+        match open_sealed(decoded, &message.sender, state) {
+            Some(inner) => {
+                decoded = inner;
+                state.metrics.record_e2ee_opened();
+            }
+            None => {
+                state.metrics.record_e2ee_dropped();
+                return;
+            }
+        }
+    }
+    if !payload_well_formed(&decoded) {
+        state.metrics.record_invalid();
+        return;
+    }
+    if session.is_some() {
+        let allowed = if state.private {
+            client_accepts(&decoded)
+        } else {
+            gateway_accepts(&decoded)
+        };
+        if !allowed {
+            state.metrics.record_stream_refused();
+            return;
+        }
+        if let NetworkMessage::RelayDeliver {
+            origin,
+            origin_addr,
+            target,
+            ..
+        } = &mut decoded
+        {
+            if state.private {
+                // A client forwards for no one.
+                if *target != state.local_key {
+                    state.metrics.record_stream_refused();
+                    return;
+                }
+            } else {
+                // A client may relay only as itself, to someone else, and
+                // never names the address replies go to.
+                if *origin != message.sender || *target == state.local_key {
+                    state.metrics.record_stream_refused();
+                    return;
+                }
+                *origin_addr = from;
+            }
+        }
+    }
+    // A client is not a network peer: it is never registered.
+    let register = session.is_none() || state.private;
+
+    // Selective ACK: acks complete a pending send (RTT sample),
+    // everything else gets acked back once verified. Acks are
+    // never re-acked, so there is no storm; old peers that do
+    // not understand Ack simply never send one and the sender
+    // retransmits a few times (extra traffic, same delivery).
+    if let NetworkMessage::Ack { seq, .. } = &decoded {
+        let rtt = state
+            .pending
+            .lock()
+            .unwrap()
+            .remove(seq)
+            .map(|p| p.last_send.elapsed());
+        if register {
+            state
+                .reliability
+                .lock()
+                .unwrap()
+                .record_success(&message.sender, rtt);
+        }
+        state.metrics.record_ack_received();
+        if register {
+            register_peer(state, &message.sender, message.from, len as u64);
+        }
+        return;
+    } else {
+        send_ack(state, &message.sender, message.from, message.seq);
+    }
+
+    // Per-peer quota: a peer that floods valid messages is dropped
+    // here, before peer bookkeeping or application delivery.
+    if !limits.peers.accept(&message.sender, Instant::now()) {
+        state.metrics.record_message_rate_limited();
+        return;
+    }
+
+    // A relay-delivered envelope for us is opened here, where the
+    // replay guard and fragment reassembler live. The inner
+    // datagrams are the originator's own signed envelopes, so the
+    // relay cannot read or alter them; it only supplied routing.
+    if let NetworkMessage::RelayDeliver {
+        origin,
+        origin_addr,
+        target,
+        datagrams,
+    } = &decoded
+    {
+        if *target == state.local_key {
+            state.metrics.record_relay_delivered();
+            let relay = message.sender;
+            for datagram in datagrams.iter().take(64) {
+                let Ok(inner_envelope) =
+                    envelope::decode_for(datagram, &state.local_dh, unix_time())
+                else {
+                    continue;
+                };
+                if inner_envelope.sender != *origin || inner_envelope.sender == state.local_key {
+                    continue;
+                }
+                let Some(inner_message) = state.reassembly.lock().unwrap().insert(
+                    &inner_envelope,
+                    *origin_addr,
+                    Instant::now(),
+                ) else {
+                    continue;
+                };
+                if !state
+                    .replay
+                    .lock()
+                    .unwrap()
+                    .accept(&inner_message.sender, inner_message.seq)
+                {
+                    continue;
+                }
+                let Ok(mut inner) = serde_json::from_slice::<NetworkMessage>(&inner_message.bytes)
+                else {
+                    continue;
+                };
+                // The originator may seal payloads end-to-end:
+                // open them here before the shared checks below.
+                if matches!(inner, NetworkMessage::Sealed { .. }) {
+                    let Some(opened) = open_sealed(inner, &inner_message.sender, state) else {
+                        continue;
+                    };
+                    inner = opened;
+                }
+                if matches!(inner, NetworkMessage::RelayDeliver { .. })
+                    || !claimed_identity_matches(&inner, &inner_message.sender)
+                    || !payload_signature_valid(&inner)
+                    || !payload_well_formed(&inner)
+                    || (state.private && !client_accepts(&inner))
+                {
+                    continue;
+                }
+                if !limits.peers.accept(&inner_message.sender, Instant::now()) {
+                    state.metrics.record_message_rate_limited();
+                    continue;
+                }
+                // A private client, and anyone answering one, keeps only the
+                // route: the peer table is for addresses that may be dialled and
+                // gossiped.
+                let hidden = state.private
+                    || is_stream_addr(origin_addr)
+                    || origin_addr.ip().is_unspecified();
+                if hidden {
+                    remember_hidden_route(state, inner_message.sender, relay);
+                } else {
+                    state
+                        .relay_routes
+                        .lock()
+                        .unwrap()
+                        .insert(inner_message.sender, relay);
+                    register_peer_relayed(
+                        state,
+                        &inner_message.sender,
+                        *origin_addr,
+                        datagram.len() as u64,
+                    );
+                }
+                // A private client must not reply to an address the gateway named.
+                let seen_from = if state.private {
+                    SocketAddr::from(([0, 0, 0, 0], 0))
+                } else {
+                    *origin_addr
+                };
+                state.metrics.record_message_received();
+                let _ = sender.try_send((seen_from, inner_message.sender, inner));
+            }
+            return;
+        }
+        // Addressed elsewhere: let the handler forward it.
+    }
+
+    state.metrics.record_message_received();
+    // The whole datagram is what the newcomer cost this node in
+    // verified bytes; the join event meters exactly that.
+    if register {
+        register_peer(state, &message.sender, message.from, len as u64);
+    }
+    // Return keys are handled here and only for direct datagrams:
+    // a relayed registration carries a self-declared address.
+    match decoded {
+        NetworkMessage::ReturnKeyRegister {
+            return_key,
+            ttl_secs,
+        } => {
+            register_return_key(state, &message.sender, message.from, return_key, ttl_secs);
+            return;
+        }
+        NetworkMessage::ReturnKeyAck {
+            return_key,
+            accepted,
+        } => {
+            let keys = state.return_keys.lock().unwrap();
+            if let Some(waiter) = keys.acks.get(&(message.sender, return_key)) {
+                let _ = waiter.try_send(accepted);
+            }
+            return;
+        }
+        _ => {}
+    }
+    // A slow handler drops traffic instead of growing the queue;
+    // UDP already treats loss as normal, and the per-peer bucket
+    // keeps one sender from monopolising the queue.
+    let _ = sender.try_send((message.from, message.sender, decoded));
+}
+
+/// Route replies for `peer` through `relay` without adding it to the peer
+/// table. A peer already in the table keeps the route it has.
+fn remember_hidden_route(state: &InboundState, peer: PublicKey, relay: PublicKey) {
+    let table = state.peer_table.lock().unwrap();
+    if table.contains_key(&peer) {
+        return;
+    }
+    let mut routes = state.relay_routes.lock().unwrap();
+    if routes.len() >= MAX_HIDDEN_ROUTES && !routes.contains_key(&peer) {
+        let stale = routes.keys().find(|key| !table.contains_key(*key)).copied();
+        if let Some(stale) = stale {
+            routes.remove(&stale);
+        }
+    }
+    routes.insert(peer, relay);
 }
 
 /// Insert or refresh an authenticated peer, always using the datagram's real
@@ -1557,6 +1689,7 @@ async fn process_message(
         relay_routes,
         advertised_addr,
         punch_trust,
+        hub,
     } = context;
     match message {
         // Peer discovery: the sender is already registered by the receiver.
@@ -1715,7 +1848,9 @@ async fn process_message(
             if target == config.keypair.public {
                 return; // local delivery is handled by the receiver loop
             }
-            let (target_addr, target_is_relayed) = {
+            let (target_addr, target_is_relayed) = if let Some(addr) = hub.addr_of(&target) {
+                (addr, false)
+            } else {
                 let peers = peer_table.lock().unwrap();
                 match peers.get(&target) {
                     Some(peer) => (
@@ -1844,7 +1979,11 @@ fn send_signed_route(
 /// the victim's local network position. Multicast, unspecified, and broadcast
 /// addresses are never dial targets.
 fn acceptable_gossip_addr(sender: IpAddr, addr: SocketAddr) -> bool {
-    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+    if addr.port() == 0
+        || addr.ip().is_unspecified()
+        || addr.ip().is_multicast()
+        || is_stream_addr(&addr)
+    {
         return false;
     }
     match addr.ip() {
@@ -2119,6 +2258,8 @@ mod tests {
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel(8);
         let (relay_tx, mut relay_rx) = mpsc::channel(8);
         let state = InboundState {
+            private: false,
+            stream_reassembly: Mutex::default(),
             peer_table: Arc::new(Mutex::new(peers)),
             max_peers: 16,
             replay: Arc::new(Mutex::new(ReplayGuard::default())),

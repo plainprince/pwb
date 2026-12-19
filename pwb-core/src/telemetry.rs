@@ -28,6 +28,10 @@ use serde_json::Value;
 pub struct Metrics {
     started_at: Instant,
     pub datagrams_received: AtomicU64,
+    pub gateway_sessions: AtomicU64,
+    pub gateway_refused: AtomicU64,
+    pub gateway_links: AtomicU64,
+    pub stream_messages_refused: AtomicU64,
     pub datagrams_sent: AtomicU64,
     pub bytes_received: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -63,6 +67,10 @@ impl Metrics {
         Self {
             started_at: Instant::now(),
             datagrams_received: AtomicU64::new(0),
+            gateway_sessions: AtomicU64::new(0),
+            gateway_refused: AtomicU64::new(0),
+            gateway_links: AtomicU64::new(0),
+            stream_messages_refused: AtomicU64::new(0),
             datagrams_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
@@ -110,6 +118,26 @@ impl Metrics {
     pub fn record_datagram_sent(&self, bytes: usize) {
         Self::bump(&self.datagrams_sent, 1);
         Self::bump(&self.bytes_sent, bytes as u64);
+    }
+
+    /// A gateway client identified itself.
+    pub fn record_gateway_session(&self) {
+        Self::bump(&self.gateway_sessions, 1);
+    }
+
+    /// A connection was turned away by the gateway limits.
+    pub fn record_gateway_refused(&self) {
+        Self::bump(&self.gateway_refused, 1);
+    }
+
+    /// This private node connected to a gateway.
+    pub fn record_gateway_link(&self) {
+        Self::bump(&self.gateway_links, 1);
+    }
+
+    /// A message over a gateway stream was not allowed.
+    pub fn record_stream_refused(&self) {
+        Self::bump(&self.stream_messages_refused, 1);
     }
 
     pub fn record_message_received(&self) {
@@ -218,6 +246,10 @@ impl Metrics {
         MetricsSnapshot {
             uptime_secs: self.uptime_secs(),
             datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
+            gateway_sessions: self.gateway_sessions.load(Ordering::Relaxed),
+            gateway_refused: self.gateway_refused.load(Ordering::Relaxed),
+            gateway_links: self.gateway_links.load(Ordering::Relaxed),
+            stream_messages_refused: self.stream_messages_refused.load(Ordering::Relaxed),
             datagrams_sent: self.datagrams_sent.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
             bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
@@ -320,6 +352,13 @@ impl Metrics {
             ("pwb_retransmits_total", snapshot.retransmits),
             ("pwb_retransmit_expired_total", snapshot.retransmit_expired),
             ("pwb_onion_hedged_total", snapshot.onion_hedged),
+            ("pwb_gateway_sessions_total", snapshot.gateway_sessions),
+            ("pwb_gateway_refused_total", snapshot.gateway_refused),
+            ("pwb_gateway_links_total", snapshot.gateway_links),
+            (
+                "pwb_stream_messages_refused_total",
+                snapshot.stream_messages_refused,
+            ),
         ];
         let mut out = String::new();
         for (name, value) in gauges {
@@ -371,6 +410,10 @@ pub struct MetricsSnapshot {
     pub retransmits: u64,
     pub retransmit_expired: u64,
     pub onion_hedged: u64,
+    pub gateway_sessions: u64,
+    pub gateway_refused: u64,
+    pub gateway_links: u64,
+    pub stream_messages_refused: u64,
 }
 
 /// Whether structured JSON logging was requested for this process.

@@ -311,6 +311,18 @@ fn encode_empty(
     Ok(datagram)
 }
 
+/// The claimed sender and total message length of an envelope datagram, read
+/// without verifying anything. Only for refusing early; [`decode_for`] is
+/// still what authenticates the sender.
+pub(crate) fn peek(datagram: &[u8]) -> Option<(PublicKey, usize)> {
+    if datagram.len() < PREFIX_LEN + TAG_LEN || datagram[0..8] != MAGIC {
+        return None;
+    }
+    let mut sender = [0u8; 32];
+    sender.copy_from_slice(&datagram[38..70]);
+    Some((PublicKey(sender), read_u32(datagram, 14) as usize))
+}
+
 /// Decode, verify, and decrypt one datagram for `recipient`. `now_unix` bounds
 /// forward clock skew.
 pub(crate) fn decode_for(

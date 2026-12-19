@@ -1316,6 +1316,9 @@ pub enum NetworkError {
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    #[error("Not available in private mode: {0}")]
+    PrivateMode(&'static str),
+
     #[error("Peer not found: {0}")]
     PeerNotFound(String),
 

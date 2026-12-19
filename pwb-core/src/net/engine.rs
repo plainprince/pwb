@@ -23,13 +23,41 @@ use crate::onion::{CoverConfig, OnionCell};
 use super::addr::prefer_family;
 use super::e2ee::{self, E2eeState};
 use super::envelope::{self, Reassembler, ReplayGuard, MAX_MESSAGE_SIZE};
+use super::gateway::{self, GatewayContext, GatewayLimits};
 use super::loops;
 use super::messages::{NetworkError, NetworkMessage, OutgoingDatagram, SendFlags};
 use super::onion_transport::{
     self, OnionAssembly, OnionKind, OnionRequest, OnionReturnPath, RelayEvent,
 };
+use super::private::{self, Link, LinkContext, PrivateConfig, PrivateError};
 use super::punch::PunchTrust;
 use super::return_keys::{PendingReturn, ReturnKeys, MAX_RETURN_KEY_TTL};
+use super::socks5;
+use super::stream::{self, is_stream_addr, StreamFrame, StreamHub};
+
+/// The shortest wait a private engine gives any request: every round trip
+/// crosses Tor and a gateway that may have to ask the swarm.
+const PRIVATE_TIMEOUT_FLOOR: Duration = Duration::from_secs(20);
+
+/// The source shown for traffic whose origin address must not be used.
+const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+/// What makes an engine private: where its gateways are.
+struct PrivateState {
+    proxy: SocketAddr,
+    links: Vec<Arc<Link>>,
+}
+
+/// Whether a gateway passes this message on to its private clients.
+fn floods_to_clients(message: &NetworkMessage) -> bool {
+    matches!(
+        message,
+        NetworkMessage::RoomPost(_)
+            | NetworkMessage::RoomSubscribe { .. }
+            | NetworkMessage::BlogEntry(_)
+            | NetworkMessage::BlogSubscribe { .. }
+    )
+}
 
 /// Peers that have been silent for this long are removed from the table.
 /// Any authenticated message refreshes a peer, and the heartbeat pings every
@@ -285,6 +313,15 @@ pub struct NodeEngine {
     /// Per-peer RTT / loss estimates driving retransmit timeouts and
     /// reliability-aware onion path selection (route around slow relays).
     reliability: super::reliability::SharedReliability,
+    /// Live stream connections: a gateway's clients, or a private engine's
+    /// gateways. Clients exist here and nowhere else.
+    hub: Arc<StreamHub>,
+    stream_tx: mpsc::Sender<StreamFrame>,
+    stream_rx: Mutex<Option<mpsc::Receiver<StreamFrame>>>,
+    /// `Some` for an engine built by [`NodeEngine::new_private`].
+    private: Option<Arc<PrivateState>>,
+    /// The gateway listener or gateway connections, aborted by `stop`.
+    stream_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl NodeEngine {
@@ -294,6 +331,7 @@ impl NodeEngine {
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOUND_QUEUE);
         let dh_keypair = DhKeypair::from_ed25519(&config.keypair);
         let local_id = NodeId::from_public_key(&config.keypair.public);
+        let (stream_tx, stream_rx) = mpsc::channel(stream::INBOUND_FRAMES);
 
         Self {
             config,
@@ -327,7 +365,138 @@ impl NodeEngine {
             e2ee: Arc::new(E2eeState::default()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(Mutex::new(super::reliability::ReliabilityTracker::default())),
+            hub: Arc::default(),
+            stream_tx,
+            stream_rx: Mutex::new(Some(stream_rx)),
+            private: None,
+            stream_tasks: Arc::default(),
         }
+    }
+
+    /// Create a private engine: it binds no socket, dials nothing but the
+    /// SOCKS5 proxy, resolves no names and talks only to the configured
+    /// gateways. [`Self::start`] begins connecting; use
+    /// [`Self::connect_gateways`] to learn whether one answered.
+    pub fn new_private(keypair: Keypair, config: PrivateConfig) -> Result<Self, PrivateError> {
+        config.validate()?;
+        let mut engine = Self::new(NodeConfig {
+            listen_addr: NO_ADDRESS,
+            keypair,
+            bootstrap_peers: Vec::new(),
+            stun_server: None,
+            max_peers: 16,
+            heartbeat_interval: Duration::from_secs(30),
+        });
+        let links = config
+            .gateways
+            .into_iter()
+            .map(|spec| {
+                Arc::new(Link {
+                    spec,
+                    addr: stream::synthetic_addr(),
+                    user: socks5::isolation_token(),
+                })
+            })
+            .collect();
+        engine.private = Some(Arc::new(PrivateState {
+            proxy: config.proxy,
+            links,
+        }));
+        Ok(engine)
+    }
+
+    /// Whether this engine was built by [`Self::new_private`].
+    pub fn is_private(&self) -> bool {
+        self.private.is_some()
+    }
+
+    fn require_public(&self, what: &'static str) -> Result<(), NetworkError> {
+        if self.is_private() {
+            return Err(NetworkError::PrivateMode(what));
+        }
+        Ok(())
+    }
+
+    fn is_configured_gateway(&self, key: &PublicKey) -> bool {
+        self.private
+            .as_ref()
+            .is_some_and(|private| private.links.iter().any(|l| l.spec.public_key == *key))
+    }
+
+    /// Whether `key` is a private client connected to this gateway. Such a
+    /// peer gets answers, but earns no receipts or credit and must never be
+    /// recorded as a network peer.
+    pub fn is_gateway_client(&self, key: &PublicKey) -> bool {
+        !self.is_private() && self.hub.addr_of(key).is_some()
+    }
+
+    /// The identity of the gateway client behind `addr`, the source address
+    /// subscribers see on that client's messages.
+    pub fn gateway_client_at(&self, addr: SocketAddr) -> Option<PublicKey> {
+        if self.is_private() {
+            return None;
+        }
+        self.hub.key_at(&addr)
+    }
+
+    /// `base`, raised to what a private engine's round trips need.
+    pub fn timeout(&self, base: Duration) -> Duration {
+        if self.is_private() {
+            base.max(PRIVATE_TIMEOUT_FLOOR)
+        } else {
+            base
+        }
+    }
+
+    /// Wait until a gateway has proven its key, and return the connected
+    /// ones. A binary that gets an error here should exit.
+    pub async fn connect_gateways(&self, timeout: Duration) -> Result<Vec<PeerInfo>, NetworkError> {
+        let Some(private) = &self.private else {
+            return Err(NetworkError::InvalidMessage);
+        };
+        let mut live = self.hub.live();
+        tokio::time::timeout(timeout, live.wait_for(|sessions| *sessions > 0))
+            .await
+            .map_err(|_| NetworkError::Timeout)?
+            .map_err(|_| NetworkError::Timeout)?;
+        Ok(private
+            .links
+            .iter()
+            .filter(|link| self.hub.addr_of(&link.spec.public_key).is_some())
+            .filter_map(|link| self.get_peer(&link.spec.public_key))
+            .collect())
+    }
+
+    /// Serve private clients over TCP on `listen`, returning the bound
+    /// address. The engine must be public and started. Put a Tor onion
+    /// service in front of it rather than exposing it directly.
+    pub async fn start_gateway(
+        &self,
+        listen: SocketAddr,
+        limits: GatewayLimits,
+    ) -> Result<SocketAddr, NetworkError> {
+        self.require_public("serving as a gateway")?;
+        if !self.is_running() {
+            return Err(NetworkError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "start the engine before the gateway",
+            )));
+        }
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let bound = listener.local_addr()?;
+        let context = GatewayContext {
+            keypair: self.config.keypair.clone(),
+            dh: self.dh_keypair.clone(),
+            peer_table: Arc::clone(&self.peer_table),
+            replay: Arc::clone(&self.replay),
+            seq: Arc::clone(&self.seq),
+            hub: Arc::clone(&self.hub),
+            inbound: self.stream_tx.clone(),
+            metrics: Arc::clone(&self.metrics),
+        };
+        let task = tokio::spawn(gateway::listen(listener, context, limits));
+        self.stream_tasks.lock().unwrap().push(task);
+        Ok(bound)
     }
 
     /// Enable decoy onion traffic with the given timing configuration.
@@ -370,19 +539,26 @@ impl NodeEngine {
 
         // Bind the UDP listen socket for all network I/O. The engine only
         // becomes "running" once the socket exists, so a failed bind leaves
-        // it startable instead of permanently half-started.
-        let socket = Arc::new(bind_udp_socket(self.config.listen_addr)?);
-        let bound_addr = socket.local_addr()?;
-        *self.socket.lock().unwrap() = Some(Arc::clone(&socket));
+        // it startable instead of permanently half-started. A private engine
+        // never binds one.
+        let socket = match self.private {
+            Some(_) => None,
+            None => Some(Arc::new(bind_udp_socket(self.config.listen_addr)?)),
+        };
+        let bound_addr = match &socket {
+            Some(socket) => socket.local_addr()?,
+            None => NO_ADDRESS,
+        };
+        *self.socket.lock().unwrap() = socket.clone();
         self.set_running();
 
         // NAT traversal: ask the STUN server for our public IP:port so
         // connection links advertise a dialable public address instead of a
         // private LAN address. Best-effort: a failed STUN query falls back to
         // the local bound address.
-        if let Some(stun_server) = self.config.stun_server {
+        if let (Some(socket), Some(stun_server)) = (&socket, self.config.stun_server) {
             if let Some(mapped) =
-                discover_mapped_address(&socket, stun_server, Duration::from_secs(5)).await
+                discover_mapped_address(socket, stun_server, Duration::from_secs(5)).await
             {
                 *self.public_addr.lock().unwrap() = Some(mapped);
             }
@@ -399,6 +575,14 @@ impl NodeEngine {
             *self.running.lock().unwrap() = false;
             return Err(NetworkError::InvalidMessage);
         };
+        let Some(stream_rx) = self.stream_rx.lock().unwrap().take() else {
+            *self.running.lock().unwrap() = false;
+            return Err(NetworkError::InvalidMessage);
+        };
+        let hub_for_sender = Arc::clone(&self.hub);
+        let hub_for_handler = Arc::clone(&self.hub);
+        let receiver_socket = socket.clone();
+        let private = self.private.clone();
 
         let peer_table = Arc::clone(&self.peer_table);
         let peer_table_for_receiver = Arc::clone(&self.peer_table);
@@ -462,6 +646,7 @@ impl NodeEngine {
                     relay_routes: relay_routes_for_handler,
                     advertised_addr,
                     punch_trust,
+                    hub: hub_for_handler,
                 },
             )
             .await;
@@ -469,7 +654,14 @@ impl NodeEngine {
         // Spawn outgoing sender loop (transmits queued datagrams to peers).
         // Plus the selective-retransmit loop (ACK-driven retries for loss).
         tokio::spawn(async move {
-            loops::sender_loop(socket, outgoing_rx, running_clone2, metrics_for_sender).await;
+            loops::sender_loop(
+                socket,
+                outgoing_rx,
+                hub_for_sender,
+                running_clone2,
+                metrics_for_sender,
+            )
+            .await;
         });
         {
             let tx = outgoing_for_retransmit.clone();
@@ -485,7 +677,8 @@ impl NodeEngine {
         // Optional decoy dispatch. Kept off unless the operator asked for it;
         // the loop samples an exponential delay and needs at least three peer
         // relays to form a path.
-        if let Some(cover_config) = self.cover.lock().unwrap().clone() {
+        let cover = self.cover.lock().unwrap().clone();
+        if let Some(cover_config) = cover.filter(|_| private.is_none()) {
             let cover_outgoing = self.outgoing_tx.clone();
             let cover_peers = Arc::clone(&self.peer_table);
             let cover_metrics = Arc::clone(&self.metrics);
@@ -503,16 +696,19 @@ impl NodeEngine {
 
         // Spawn inbound receiver loop (verifies envelopes, reassembles
         // fragments, drops replays, then dispatches messages).
-        let receiver_socket = self.socket.lock().unwrap().as_ref().unwrap().clone();
+        let is_private = private.is_some();
         let local_key = self.config.keypair.public;
         let local_keypair = self.config.keypair.clone();
         let max_peers = self.config.max_peers;
         tokio::spawn(async move {
             loops::receiver_loop(
                 receiver_socket,
+                stream_rx,
                 message_sender,
                 running_clone3,
                 loops::InboundState {
+                    private: is_private,
+                    stream_reassembly: Mutex::default(),
                     peer_table: peer_table_for_receiver,
                     max_peers,
                     replay: Arc::clone(&replay),
@@ -558,7 +754,27 @@ impl NodeEngine {
         // Start LAN discovery sharing this engine's peer table. Loopback-only
         // nodes skip discovery: beacons cannot reach them, and binding the
         // shared discovery port would collide with other local test nodes.
-        if !self.config.listen_addr.ip().is_loopback() {
+        if let Some(private) = private {
+            let context = Arc::new(LinkContext {
+                proxy: private.proxy,
+                keypair: self.config.keypair.clone(),
+                dh: self.dh_keypair.clone(),
+                peer_table: Arc::clone(&self.peer_table),
+                routing: Arc::clone(&self.routing),
+                replay: Arc::clone(&self.replay),
+                seq: Arc::clone(&self.seq),
+                hub: Arc::clone(&self.hub),
+                inbound: self.stream_tx.clone(),
+                metrics: Arc::clone(&self.metrics),
+            });
+            let mut tasks = self.stream_tasks.lock().unwrap();
+            for link in &private.links {
+                tasks.push(tokio::spawn(private::link_loop(
+                    Arc::clone(&context),
+                    Arc::clone(link),
+                )));
+            }
+        } else if !self.config.listen_addr.ip().is_loopback() {
             let listen_port = bound_addr.port();
             let discovery = match DiscoveryService::bind_with_table(
                 DiscoveryConfig {
@@ -607,6 +823,10 @@ impl NodeEngine {
         if let Some(handle) = self.discovery_handle.lock().unwrap().take() {
             handle.abort();
         }
+        for task in self.stream_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        self.hub.clear();
     }
 
     /// Whether the engine has been started.
@@ -700,14 +920,7 @@ impl NodeEngine {
         let key = *peer;
         // Resolve the peer first so an unknown peer reports PeerNotFound
         // before any per-message crypto work.
-        let (addr, via) = {
-            let peer_table = self.peer_table.lock().unwrap();
-            let Some(info) = peer_table.get(&key) else {
-                return Err(NetworkError::PeerNotFound(key.to_hex()));
-            };
-            let via = self.relay_routes.lock().unwrap().get(&key).copied();
-            (info.address, via)
-        };
+        let (addr, via) = self.route(&key)?;
 
         let message = if flags.contains(SendFlags::E2EE) {
             self.seal_message(peer, message)?
@@ -716,10 +929,15 @@ impl NodeEngine {
         };
         // Acks complete reliability; never track them (no ack storm) and
         // never retransmit liveness probes themselves (dial retries those).
+        // Streams do not lose data (a lost connection drops everything, and a
+        // retransmit timer would have to exceed the pending lifetime), and a
+        // route with no address has nothing to retransmit to.
         let track = !matches!(
             message,
             NetworkMessage::Ack { .. } | NetworkMessage::Ping { .. } | NetworkMessage::Pong { .. }
-        );
+        ) && !self.is_private()
+            && !is_stream_addr(&addr)
+            && !addr.ip().is_unspecified();
         let (seq, datagrams) = self.encode_message_for_tracked(peer, &message)?;
         if track {
             let rto = self.rto_for(&key);
@@ -741,6 +959,39 @@ impl NodeEngine {
                 Ok(())
             }
         }
+    }
+
+    /// Where a message for `key` goes: the address, and the relay to wrap it
+    /// for if it is not sent directly.
+    fn route(&self, key: &PublicKey) -> Result<(SocketAddr, Option<PublicKey>), NetworkError> {
+        // A gateway client wins over anything gossip says about its key.
+        if let Some(addr) = self.hub.addr_of(key) {
+            return Ok((addr, None));
+        }
+        let peer_table = self.peer_table.lock().unwrap();
+        let relay_routes = self.relay_routes.lock().unwrap();
+        let via = relay_routes.get(key).copied();
+        if let Some(info) = peer_table.get(key) {
+            return Ok((info.address, via));
+        }
+        if via.is_some() {
+            return Ok((NO_ADDRESS, via));
+        }
+        // A private engine knows only its gateways; everyone else is reached
+        // through the first one that is connected.
+        if !self.is_configured_gateway(key) {
+            let gateway = self.private.as_ref().and_then(|private| {
+                private
+                    .links
+                    .iter()
+                    .map(|link| link.spec.public_key)
+                    .find(|gateway| self.hub.addr_of(gateway).is_some())
+            });
+            if gateway.is_some() {
+                return Ok((NO_ADDRESS, gateway));
+            }
+        }
+        Err(NetworkError::PeerNotFound(key.to_hex()))
     }
 
     fn rto_for(&self, peer: &PublicKey) -> std::time::Duration {
@@ -914,7 +1165,12 @@ impl NodeEngine {
             }
             relay_peer.address
         };
-        let origin_addr = self.advertised_addr().ok_or(NetworkError::InvalidMessage)?;
+        // A private node has no address to give; the gateway substitutes the
+        // connection's synthetic one.
+        let origin_addr = match self.private {
+            Some(_) => NO_ADDRESS,
+            None => self.advertised_addr().ok_or(NetworkError::InvalidMessage)?,
+        };
         let wrapper = NetworkMessage::RelayDeliver {
             origin: self.config.keypair.public,
             origin_addr,
@@ -959,10 +1215,13 @@ impl NodeEngine {
         message: NetworkMessage,
         flags: SendFlags,
     ) -> Result<(), NetworkError> {
-        let peers = {
+        let mut peers = {
             let peer_table = self.peer_table.lock().unwrap();
             peer_table.keys().copied().collect::<Vec<_>>()
         };
+        if floods_to_clients(&message) {
+            self.add_clients(&mut peers, None);
+        }
         for public_key in peers {
             // Each peer has its own ciphertext, and relayed peers go through
             // their relay rather than being sent a direct datagram they cannot
@@ -1006,6 +1265,28 @@ impl NodeEngine {
         peers
     }
 
+    /// Append this gateway's private clients to `targets`, except the one at
+    /// `exclude`.
+    fn add_clients(&self, targets: &mut Vec<PublicKey>, exclude: Option<SocketAddr>) {
+        if self.is_private() {
+            return;
+        }
+        let excluded = exclude.and_then(|addr| self.hub.key_at(&addr));
+        for key in self.hub.keys() {
+            if Some(key) != excluded && !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+    }
+
+    /// [`Self::gossip_targets`] plus every private client. Use this to forward
+    /// room posts and blog entries; never for peer tables or claims.
+    pub fn flood_targets(&self, exclude: Option<SocketAddr>, fanout: usize) -> Vec<PublicKey> {
+        let mut targets = self.gossip_targets(exclude, fanout);
+        self.add_clients(&mut targets, exclude);
+        targets
+    }
+
     /// Flood `message` to a random subset of peers (gossip dissemination).
     ///
     /// Same per-recipient ciphertext semantics as [`Self::broadcast`], but
@@ -1042,7 +1323,11 @@ impl NodeEngine {
     ) -> Result<(), NetworkError> {
         // Best-effort by design: gossip that aborts on the first stale peer
         // would silently shrink every flood round on a churning swarm.
-        let targets = self.gossip_targets(None, fanout);
+        let targets = if floods_to_clients(&message) {
+            self.flood_targets(None, fanout)
+        } else {
+            self.gossip_targets(None, fanout)
+        };
         if targets.is_empty() {
             return Ok(());
         }
@@ -1078,6 +1363,9 @@ impl NodeEngine {
         addr: SocketAddr,
         message: NetworkMessage,
     ) -> Result<(), NetworkError> {
+        if let Some(key) = self.hub.key_at(&addr) {
+            return self.send_to(&key, message);
+        }
         // Replies are encrypted for the peer at this address. The receiver
         // loop registers every authenticated sender before dispatch, so the
         // normal reply path always has a key. Sending to an address we have
@@ -1178,6 +1466,7 @@ impl NodeEngine {
         path: &[DhPublicKey],
         message: &NetworkMessage,
     ) -> Result<(), NetworkError> {
+        self.require_public("onion routing")?;
         let first = *path.first().ok_or(NetworkError::InvalidMessage)?;
         let addr = self
             .onion_address(&first)
@@ -1247,6 +1536,7 @@ impl NodeEngine {
         message: &NetworkMessage,
         timeout: Duration,
     ) -> Result<NetworkMessage, NetworkError> {
+        self.require_public("onion requests")?;
         if path.len() < 3 {
             return Err(NetworkError::InvalidMessage);
         }
@@ -1507,6 +1797,7 @@ impl NodeEngine {
         return_path: Option<&OnionReturnPath>,
         message: &NetworkMessage,
     ) -> Result<(), NetworkError> {
+        self.require_public("onion routing")?;
         let bytes = serde_json::to_vec(message).map_err(NetworkError::Serialization)?;
         let chunks = onion_transport::encode_message_with(
             signing_key,
@@ -1579,6 +1870,12 @@ impl NodeEngine {
         }
         if known.is_empty() {
             return Vec::new();
+        }
+        if self.is_private() {
+            // Gateways do not answer FIND_NODE for clients.
+            let mut contacts: Vec<Contact> = known.into_values().collect();
+            contacts.sort_by_key(|contact| contact.node_id.xor(&target));
+            return contacts;
         }
 
         let mut queried: HashSet<NodeId> = HashSet::new();
@@ -1665,6 +1962,11 @@ impl NodeEngine {
 
     /// Add a peer to the peer table.
     pub fn add_peer(&self, peer_info: PeerInfo) {
+        // A private engine learns peers only from its gateway connections,
+        // and a stream address is never a network peer.
+        if self.is_private() || is_stream_addr(&peer_info.address) {
+            return;
+        }
         let mut peer_table = self.peer_table.lock().unwrap();
         peer_table.insert(peer_info.public_key, peer_info);
     }
@@ -1757,6 +2059,13 @@ impl NodeEngine {
         addr: SocketAddr,
         pubkey: PublicKey,
     ) -> Result<PeerInfo, NetworkError> {
+        if self.is_private() {
+            // The gateways are already connected; nothing else may be added.
+            return match self.get_peer(&pubkey) {
+                Some(peer) if self.is_configured_gateway(&pubkey) => Ok(peer),
+                _ => Err(NetworkError::PrivateMode("connecting to a peer directly")),
+            };
+        }
         if addr.port() == 0 {
             return Err(NetworkError::InvalidConnectionLink(
                 "port 0 is not a valid connection address".to_string(),
@@ -1939,6 +2248,7 @@ impl NodeEngine {
         target: PublicKey,
         timeout: Duration,
     ) -> Result<PeerInfo, NetworkError> {
+        self.require_public("hole punching")?;
         // Prefer a rendezvous this node chose: the target only honours signals
         // from one it contacted itself, which is usually a shared seed.
         let rendezvous = {
@@ -1970,6 +2280,7 @@ impl NodeEngine {
         target: PublicKey,
         timeout: Duration,
     ) -> Result<PeerInfo, NetworkError> {
+        self.require_public("hole punching")?;
         if target == self.config.keypair.public || rendezvous == self.config.keypair.public {
             return Err(NetworkError::InvalidMessage);
         }
@@ -2023,6 +2334,7 @@ impl NodeEngine {
         target_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<PeerInfo, NetworkError> {
+        self.require_public("relayed connections")?;
         if target == self.config.keypair.public
             || relay == self.config.keypair.public
             || relay == target
@@ -2052,6 +2364,7 @@ impl NodeEngine {
         pubkey: PublicKey,
         timeout: Duration,
     ) -> Result<PeerInfo, NetworkError> {
+        self.require_public("resilient dialling")?;
         if let Ok(peer) = self.dial(addr, pubkey, timeout).await {
             return Ok(peer);
         }
@@ -2141,6 +2454,9 @@ impl NodeEngine {
     ///
     /// Returns how many peers received the table.
     pub fn announce_peer_table_now(&self, sender_pubkey: PublicKey) -> usize {
+        if self.is_private() {
+            return 0;
+        }
         let peers: Vec<(SocketAddr, PublicKey)> = {
             use rand::seq::SliceRandom;
             let table = self.peer_table.lock().unwrap();
@@ -2200,6 +2516,9 @@ impl NodeEngine {
 /// unspecified IP) are dropped by the receiving engine, and an advertised peer
 /// still has to authenticate before it is trusted.
 pub async fn peer_exchange_loop(engine: NodeEngine, sender_pubkey: PublicKey, interval: Duration) {
+    if engine.is_private() {
+        return;
+    }
     let mut ticker = tokio::time::interval(interval);
     loop {
         ticker.tick().await;
@@ -2335,6 +2654,11 @@ impl Clone for NodeEngine {
             e2ee: Arc::clone(&self.e2ee),
             pending: Arc::clone(&self.pending),
             reliability: Arc::clone(&self.reliability),
+            hub: Arc::clone(&self.hub),
+            stream_tx: self.stream_tx.clone(),
+            stream_rx: Mutex::new(None),
+            private: self.private.clone(),
+            stream_tasks: Arc::clone(&self.stream_tasks),
         }
     }
 }

@@ -32,13 +32,16 @@ mod e2ee;
 pub mod egress;
 mod engine;
 mod envelope;
+mod gateway;
 mod loops;
 mod messages;
 mod onion_transport;
+mod private;
 mod punch;
 pub mod reliability;
 mod return_keys;
 pub mod socks5;
+mod stream;
 pub use reliability::{PendingSend, ReliabilityTracker};
 
 #[cfg(test)]
@@ -53,6 +56,7 @@ pub use engine::{
     peer_exchange_loop, resolve_bootstrap_peer, BootstrapPeer, NodeConfig, NodeEngine, PeerInfo,
     RendezvousEvent, GOSSIP_FANOUT, MAINTENANCE_PINGS_PER_TICK, PEER_EXCHANGE_ADVERTISED_MAX,
 };
+pub use gateway::GatewayLimits;
 pub use messages::{
     blog_entry_sign_message, decode_artifact_chunk, decode_punch_probe,
     domain_claim_funding_sign_message, domain_claim_sign_message, encode_artifact_chunk,
@@ -70,3 +74,9 @@ pub use messages::{
     ROOM_HISTORY_MAX, ROOM_POST_HOPS, ROOM_POST_PREFIX, SHARD_RESPONSE_PREFIX,
 };
 pub use onion_transport::{OnionKind, OnionMessage, OnionRequest, OnionReturnPath, RelayEvent};
+pub use private::{
+    parse_private_cli, parse_proxy, CliPolicy, Flag, GatewaySpec, PrivateConfig, PrivateError,
+    PrivateProfile, PrivateStartup, BROWSER_CLI, DEFAULT_PROXY, GATEWAY_CONNECT_TIMEOUT,
+    MAX_GATEWAYS, NODE_CLI,
+};
+pub use stream::is_stream_addr;
