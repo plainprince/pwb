@@ -52,6 +52,7 @@ use super::pricing::PricingEpochStats;
 use super::registry::{ClaimFunding, DomainRecord, DomainRegistry};
 use crate::blind::{claim_from_wire, claim_to_wire, BlindClaimError};
 use crate::credit::{CreditLedger, LedgerError};
+use crate::federation::{Missing, OnBehalf};
 use crate::host::ArtifactHost;
 use crate::ledger::{
     select_attestors, LedgerError as AttestationError, QuorumCertificate, DEFAULT_ATTESTOR_N,
@@ -140,6 +141,15 @@ struct ClaimFields {
     signature: pwb_core::crypto::Signature,
 }
 
+/// One remote resolution awaiting answers.
+struct PendingResolve {
+    domain: String,
+    answer: mpsc::UnboundedSender<Option<DomainRecord>>,
+    /// Peers asked, and those that do not know the name.
+    asked: usize,
+    missed: HashSet<SocketAddr>,
+}
+
 /// Why a local claim was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimError {
@@ -159,6 +169,8 @@ pub enum ClaimError {
     Attestation(String),
     /// A blind voucher claim was refused.
     Blind(String),
+    /// This node runs in private mode, where claims are not supported.
+    PrivateMode,
 }
 
 impl std::fmt::Display for ClaimError {
@@ -176,6 +188,10 @@ impl std::fmt::Display for ClaimError {
             ClaimError::Persist(e) => write!(f, "cannot persist credits: {e}"),
             ClaimError::Attestation(e) => write!(f, "balance attestation failed: {e}"),
             ClaimError::Blind(e) => write!(f, "blind voucher claim failed: {e}"),
+            ClaimError::PrivateMode => write!(
+                f,
+                "domain claims are not available in private mode; claim from a public node"
+            ),
         }
     }
 }
@@ -194,7 +210,8 @@ pub struct DomainService {
     /// Bounded LRU so a long-lived node cannot grow memory without bound.
     seen_claims: Mutex<ClaimDedup>,
     /// In-flight remote resolutions, keyed by query id.
-    pending_queries: Mutex<HashMap<u64, mpsc::UnboundedSender<Option<DomainRecord>>>>,
+    pending_queries: Mutex<HashMap<u64, PendingResolve>>,
+    on_behalf: Arc<OnBehalf>,
     next_query_id: AtomicU64,
     /// Quorum certificates that back attested records, keyed by
     /// `(owner, funding head)`. Registry sync attaches them so a late joiner
@@ -246,7 +263,9 @@ impl DomainService {
         let ledger_path = persist_path
             .as_ref()
             .map(|path| path.with_file_name("credits.json"));
+        let on_behalf = OnBehalf::shared(engine.public_key());
         let service = Self {
+            on_behalf,
             engine,
             registry,
             ledger: Arc::new(CreditLedger::new(keypair.clone(), ledger_path, seed)),
@@ -342,6 +361,9 @@ impl DomainService {
     /// Dial a `plain://nodes.plain?connect=...` link from the `nodes.plain`
     /// connect card. Returns the verified peer after the Ping/Pong probe.
     pub async fn dial_link(&self, link: &str) -> Result<pwb_core::net::PeerInfo, String> {
+        if self.engine.is_private() {
+            return Err("connection links are not available in private mode".to_string());
+        }
         let Some((address, public_key)) = NodeEngine::parse_connection_link(link) else {
             return Err("could not parse the connection link".to_string());
         };
@@ -356,9 +378,17 @@ impl DomainService {
         self.registry.lock().unwrap().resolve(domain).cloned()
     }
 
+    fn require_public(&self) -> Result<(), ClaimError> {
+        if self.engine.is_private() {
+            return Err(ClaimError::PrivateMode);
+        }
+        Ok(())
+    }
+
     /// Claim `domain -> target` for this identity: validate, debit the local
     /// balance, apply locally, then broadcast and gossip the signed claim.
     pub fn claim(&self, domain: &str, target: ContentId) -> Result<DomainRecord, ClaimError> {
+        self.require_public()?;
         let domain = domain.trim().to_lowercase();
         if domain.is_empty() {
             return Err(ClaimError::EmptyDomain);
@@ -506,6 +536,7 @@ impl DomainService {
         certificate: &QuorumCertificate,
         _neighborhood: &[PublicKey],
     ) -> Result<DomainRecord, ClaimError> {
+        self.require_public()?;
         let domain = domain.trim().to_lowercase();
         if domain.is_empty() {
             return Err(ClaimError::EmptyDomain);
@@ -634,6 +665,7 @@ impl DomainService {
         claim: &BlindClaimWire,
         _neighborhood: &[PublicKey],
     ) -> Result<DomainRecord, ClaimError> {
+        self.require_public()?;
         let domain = domain.trim().to_lowercase();
         if domain.is_empty() {
             return Err(ClaimError::EmptyDomain);
@@ -808,7 +840,8 @@ impl DomainService {
         if let Some(record) = self.resolve_local(&domain) {
             return Some(record);
         }
-        if self.engine.peer_table().lock().unwrap().is_empty() {
+        let asked = self.engine.peer_table().lock().unwrap().len();
+        if asked == 0 {
             return None;
         }
 
@@ -816,7 +849,15 @@ impl DomainService {
         let mut challenge = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut challenge);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.pending_queries.lock().unwrap().insert(query_id, tx);
+        self.pending_queries.lock().unwrap().insert(
+            query_id,
+            PendingResolve {
+                domain: domain.clone(),
+                answer: tx,
+                asked,
+                missed: HashSet::new(),
+            },
+        );
 
         let _ = self.engine.broadcast(NetworkMessage::DomainQuery {
             domain: domain.clone(),
@@ -825,7 +866,8 @@ impl DomainService {
             challenge,
         });
 
-        let result = match tokio::time::timeout(RESOLVE_TIMEOUT, rx.recv()).await {
+        let wait = self.engine.timeout(RESOLVE_TIMEOUT);
+        let result = match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Some(record)) => record,
             _ => None,
         };
@@ -851,6 +893,10 @@ impl DomainService {
         let domain = domain.trim().to_lowercase();
         if let Some(record) = self.resolve_local(&domain) {
             return Ok(Some(record));
+        }
+        // Private mode has no circuits: the gateway does the lookup.
+        if self.engine.is_private() {
+            return Ok(self.resolve(&domain).await);
         }
         let mut peers = privacy::direct_peers(&self.engine);
         if peers.len() < 3 {
@@ -1013,7 +1059,7 @@ impl DomainService {
         }
     }
 
-    fn handle_message(&self, from: SocketAddr, message: NetworkMessage) {
+    fn handle_message(self: &Arc<Self>, from: SocketAddr, message: NetworkMessage) {
         match message {
             NetworkMessage::ClaimDomain {
                 domain,
@@ -1114,6 +1160,10 @@ impl DomainService {
                 if sender == self.keypair.public {
                     return;
                 }
+                if let Some(client) = self.engine.gateway_client_at(from) {
+                    self.resolve_for_client(from, client, domain, query_id);
+                    return;
+                }
                 // Only serve records we can prove the owner signed; a
                 // locally seeded record is not authoritative for the swarm.
                 let record = self
@@ -1133,15 +1183,83 @@ impl DomainService {
             NetworkMessage::DomainResponse {
                 query_id, record, ..
             } => {
-                // An unsigned or wrongly signed record is no answer at all.
-                let record = record.filter(|wire| wire.verify());
-                if let Some(tx) = self.pending_queries.lock().unwrap().remove(&query_id) {
-                    let _ = tx.send(record.map(DomainRecord::from));
+                let mut pending = self.pending_queries.lock().unwrap();
+                let Some(query) = pending.get_mut(&query_id) else {
+                    return;
+                };
+                // An unsigned or wrongly signed record, or one for another
+                // name, is no answer at all. The lookup only ends without a
+                // record once every peer asked has had nothing.
+                let record = record
+                    .filter(|wire| wire.domain == query.domain && wire.verify())
+                    .map(DomainRecord::from);
+                if record.is_none() {
+                    query.missed.insert(from);
+                    if query.missed.len() < query.asked {
+                        return;
+                    }
+                }
+                if let Some(query) = pending.remove(&query_id) {
+                    let _ = query.answer.send(record);
                 }
             }
 
             _ => {}
         }
+    }
+
+    /// Resolve a name for a private client. A swarm lookup is spawned: its
+    /// answers arrive through the loop that called this.
+    fn resolve_for_client(
+        self: &Arc<Self>,
+        from: SocketAddr,
+        client: PublicKey,
+        domain: String,
+        query_id: u64,
+    ) {
+        let name = domain.trim().to_lowercase();
+        let missing = Missing::Domain(name.clone());
+        let local = self
+            .resolve_local(&name)
+            .map(DomainRecordWire::from)
+            .filter(DomainRecordWire::verify);
+        if local.is_some() || self.on_behalf.is_missing(&missing) {
+            self.answer_client(from, domain, query_id, local);
+            return;
+        }
+        let Some(slot) = self.on_behalf.admit(client) else {
+            return;
+        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let record = service
+                .resolve(&name)
+                .await
+                .map(DomainRecordWire::from)
+                .filter(DomainRecordWire::verify);
+            if record.is_none() {
+                service.on_behalf.remember_missing(missing);
+            }
+            service.answer_client(from, domain, query_id, record);
+        });
+    }
+
+    fn answer_client(
+        &self,
+        to: SocketAddr,
+        domain: String,
+        query_id: u64,
+        record: Option<DomainRecordWire>,
+    ) {
+        let _ = self.engine.send_to_addr(
+            to,
+            NetworkMessage::DomainResponse {
+                query_id,
+                domain,
+                record,
+            },
+        );
     }
 
     /// Verify, apply, and re-gossip an inbound claim.

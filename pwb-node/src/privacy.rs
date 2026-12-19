@@ -31,6 +31,11 @@ pub enum PrivacyMode {
     /// Use the ordinary authenticated transport. Faster, but peers see the
     /// requester's address.
     Direct,
+    /// Private mode: every request goes through a gateway (normally over Tor)
+    /// on a private engine. Use the direct code paths, not the onion ones: the
+    /// gateway does the swarm lookup on this node's behalf and sees what is
+    /// asked for, linked to the private key.
+    Gateway,
 }
 
 /// Minimum hops accepted by the onion layer.

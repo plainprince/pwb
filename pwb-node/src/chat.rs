@@ -60,6 +60,9 @@ const CHAT_STORE_FILE: &str = "chat.json";
 /// confirm in milliseconds; circuit sends retransmit inside the same window.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Shown after every send from a private node, whatever route was asked for.
+pub const PRIVATE_ROUTE_NOTE: &str = "Private mode: sent end-to-end encrypted through your gateway, not an onion circuit. The gateway sees who you write to and when, and only peers it knows can be reached.";
+
 /// How a chat message reaches its peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatRoute {
@@ -491,7 +494,13 @@ impl ChatService {
         // remember a note and use the direct transport.
         let mut note = None;
         let mut path = None;
+        // A private node has no circuits, and its gateway hides its address.
+        let private = self.engine.is_private();
+        if private {
+            note = Some(PRIVATE_ROUTE_NOTE.to_string());
+        }
         let route = match route {
+            _ if private => ChatRoute::Direct,
             ChatRoute::Direct => ChatRoute::Direct,
             ChatRoute::Onion | ChatRoute::Auto => {
                 match privacy::select_path_dynamic(&self.engine, Some(*peer)) {
@@ -615,7 +624,7 @@ impl ChatService {
     /// line), and it must work whether or not the caller is on a runtime.
     fn watch_ack(&self, peer: PublicKey, id: [u8; 16]) {
         let receipts = self.receipts();
-        let timeout = self.ack_timeout;
+        let timeout = self.engine.timeout(self.ack_timeout);
         let note = no_receipt_note(&peer, timeout);
         std::thread::spawn(move || {
             std::thread::sleep(timeout);
@@ -638,7 +647,7 @@ impl ChatService {
     ) {
         let engine = self.engine.clone();
         let receipts = self.receipts();
-        let timeout = self.ack_timeout;
+        let timeout = self.engine.timeout(self.ack_timeout);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

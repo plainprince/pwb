@@ -698,7 +698,7 @@ impl RoomService {
         next.hops -= 1;
         for peer in self
             .engine
-            .gossip_targets(Some(from), pwb_core::net::GOSSIP_FANOUT)
+            .flood_targets(Some(from), pwb_core::net::GOSSIP_FANOUT)
         {
             let _ = self
                 .engine

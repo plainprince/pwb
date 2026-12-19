@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use pwb_core::crypto::{ContentId, Keypair, PublicKey};
@@ -39,7 +39,7 @@ use pwb_core::net::{
 use pwb_core::wire::Bundle;
 use rand::seq::SliceRandom;
 use rand::RngCore;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::credit::{CreditLedger, CreditMinter, IndexReceipt, QueryReceipt};
@@ -96,6 +96,114 @@ pub const PRIVATE_CHUNK_LEN: usize = 2 * 1024;
 /// Largest artifact accepted over private chunked fetch. Larger content needs
 /// a streaming protocol; refusing is safer than assembling unbounded memory.
 pub const MAX_PRIVATE_BUNDLE: usize = 2 * 1024 * 1024;
+
+/// On-behalf lookups a gateway runs at once for one private client.
+pub const ON_BEHALF_PER_CLIENT: usize = 4;
+/// On-behalf lookups a gateway runs at once for all its clients together.
+pub const ON_BEHALF_TOTAL: usize = 32;
+/// How long a gateway remembers that the swarm had nothing.
+const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+/// Most "nothing there" answers remembered.
+const NEGATIVE_MAX: usize = 1024;
+/// How long a gateway searches the swarm for an artifact a client asked for.
+/// Well inside the client's own wait, so "not found" still reaches it.
+const ON_BEHALF_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a swarm lookup came back empty for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Missing {
+    Term(String),
+    Artifact(ContentId),
+    Domain(String),
+}
+
+/// The limits and negative cache of a gateway's lookups for its clients,
+/// shared by every service on one engine identity.
+#[derive(Default)]
+pub(crate) struct OnBehalf {
+    active: Mutex<HashMap<PublicKey, usize>>,
+    missing: Mutex<HashMap<Missing, Instant>>,
+}
+
+/// One running lookup; its slot is returned on drop.
+pub(crate) struct OnBehalfSlot {
+    owner: Arc<OnBehalf>,
+    client: PublicKey,
+}
+
+impl OnBehalf {
+    /// The instance shared by the services of the gateway `key`.
+    pub(crate) fn shared(key: PublicKey) -> Arc<Self> {
+        static ALL: Mutex<Vec<(PublicKey, Weak<OnBehalf>)>> = Mutex::new(Vec::new());
+        let mut all = ALL.lock().unwrap();
+        all.retain(|(_, entry)| entry.strong_count() > 0);
+        if let Some(found) = all
+            .iter()
+            .find(|(owner, _)| *owner == key)
+            .and_then(|(_, entry)| entry.upgrade())
+        {
+            return found;
+        }
+        let created = Arc::new(Self::default());
+        all.push((key, Arc::downgrade(&created)));
+        created
+    }
+
+    /// Reserve a slot for `client`, or `None` when either cap is reached.
+    pub(crate) fn admit(self: &Arc<Self>, client: PublicKey) -> Option<OnBehalfSlot> {
+        let mut active = self.active.lock().unwrap();
+        let total: usize = active.values().sum();
+        let own = active.get(&client).copied().unwrap_or(0);
+        if total >= ON_BEHALF_TOTAL || own >= ON_BEHALF_PER_CLIENT {
+            return None;
+        }
+        active.insert(client, own + 1);
+        drop(active);
+        Some(OnBehalfSlot {
+            owner: Arc::clone(self),
+            client,
+        })
+    }
+
+    pub(crate) fn is_missing(&self, what: &Missing) -> bool {
+        self.missing
+            .lock()
+            .unwrap()
+            .get(what)
+            .is_some_and(|since| since.elapsed() < NEGATIVE_TTL)
+    }
+
+    pub(crate) fn remember_missing(&self, what: Missing) {
+        let mut missing = self.missing.lock().unwrap();
+        if missing.len() >= NEGATIVE_MAX {
+            missing.retain(|_, since| since.elapsed() < NEGATIVE_TTL);
+            if missing.len() >= NEGATIVE_MAX {
+                missing.clear();
+            }
+        }
+        missing.insert(what, Instant::now());
+    }
+}
+
+impl Drop for OnBehalfSlot {
+    fn drop(&mut self) {
+        let mut active = self.owner.active.lock().unwrap();
+        if let Some(count) = active.get_mut(&self.client) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.client);
+            }
+        }
+    }
+}
+
+/// One artifact being fetched, however many callers wait for it.
+struct PendingFetch {
+    done: broadcast::Sender<Option<Vec<u8>>>,
+    /// Peers asked, and those that said they do not have it.
+    asked: usize,
+    missed: HashSet<SocketAddr>,
+}
 
 /// Verify a wire receipt against the query it claims to answer: same term,
 /// same requester challenge, same result set, same responder.
@@ -177,7 +285,8 @@ pub struct DistributedSearch {
     /// domain service so query earnings can pay for domain claims).
     ledger: Arc<CreditLedger>,
     pending_queries: Mutex<HashMap<u64, mpsc::UnboundedSender<NetworkMessage>>>,
-    pending_fetches: Mutex<HashMap<ContentId, mpsc::UnboundedSender<Vec<u8>>>>,
+    pending_fetches: Mutex<HashMap<ContentId, PendingFetch>>,
+    on_behalf: Arc<OnBehalf>,
     next_query_id: AtomicU64,
     /// Whether the peer table was announced ahead of a private query.
     announced_for_private: AtomicBool,
@@ -204,7 +313,9 @@ impl DistributedSearch {
     ) -> Self {
         let minter = CreditMinter::with_default_policy(keypair.public);
         let ledger = Arc::new(CreditLedger::new(keypair.clone(), None, 0));
+        let on_behalf = OnBehalf::shared(engine.public_key());
         Self {
+            on_behalf,
             engine,
             index,
             host,
@@ -267,6 +378,13 @@ impl DistributedSearch {
         let content_id = self.host.store(bytes.to_vec()).ok()?;
         self.index.record_title(content_id, bundle.title.clone());
         let postings = self.index.index_bundle(content_id, &bundle);
+        // A private node publishes nothing and earns nothing.
+        if self.engine.is_private() {
+            for posting in &postings {
+                self.index.record_posting(posting);
+            }
+            return Some(content_id);
+        }
         let snippet = self.index.snippet(&content_id).unwrap_or_default();
         self.publish_postings(&postings, &snippet);
 
@@ -428,7 +546,7 @@ impl DistributedSearch {
         }
     }
 
-    async fn handle_message(&self, from: SocketAddr, message: NetworkMessage) {
+    async fn handle_message(self: &Arc<Self>, from: SocketAddr, message: NetworkMessage) {
         match message {
             // Shard write: only keep postings whose publisher signature is
             // valid; otherwise any peer could inject arbitrary search results.
@@ -493,8 +611,15 @@ impl DistributedSearch {
                     &sender,
                     &shard_query_sign_message(&term, query_id, &sender, &challenge),
                 ) {
-                    self.handle_shard_query(from, term, query_id, challenge)
-                        .await;
+                    match self.engine.gateway_client_at(from) {
+                        Some(client) => {
+                            self.query_for_client(from, client, term, query_id, challenge)
+                        }
+                        None => {
+                            self.handle_shard_query(from, term, query_id, challenge)
+                                .await
+                        }
+                    }
                 }
             }
 
@@ -513,25 +638,42 @@ impl DistributedSearch {
             // privacy-mode browser serves only onion chunk requests, so a
             // direct probe cannot confirm what it has cached.
             NetworkMessage::FetchArtifact { content_id } if self.serve_direct_artifacts => {
+                let client = self.engine.gateway_client_at(from);
                 if let Some(bytes) = self.host.get(&content_id) {
                     // Meter the bytes actually sent; they back future mints.
-                    self.minter
-                        .lock()
-                        .unwrap()
-                        .record_traffic(bytes.len() as u64);
-                    let _ = self.engine.send_to_addr(
-                        from,
-                        NetworkMessage::ArtifactResponse {
-                            content_id,
-                            bundle_bytes: bytes,
-                        },
-                    );
+                    // Serving a private client earns nothing.
+                    if client.is_none() {
+                        self.minter
+                            .lock()
+                            .unwrap()
+                            .record_traffic(bytes.len() as u64);
+                    }
+                    self.send_artifact(from, content_id, bytes);
+                } else if let Some(client) = client {
+                    self.fetch_for_client(from, client, content_id);
                 }
             }
 
             // Artifact bytes arrived: enforce content addressing, then cache
             // and index them and wake any waiter. Without the hash check a
             // peer could serve arbitrary bytes for any requested CID.
+            // A gateway says it found nothing with an empty body.
+            NetworkMessage::ArtifactResponse {
+                content_id,
+                bundle_bytes,
+            } if bundle_bytes.is_empty() && self.engine.is_private() => {
+                let mut pending = self.pending_fetches.lock().unwrap();
+                let Some(fetch) = pending.get_mut(&content_id) else {
+                    return;
+                };
+                fetch.missed.insert(from);
+                if fetch.missed.len() >= fetch.asked {
+                    if let Some(fetch) = pending.remove(&content_id) {
+                        let _ = fetch.done.send(None);
+                    }
+                }
+            }
+
             NetworkMessage::ArtifactResponse {
                 content_id,
                 bundle_bytes,
@@ -544,8 +686,8 @@ impl DistributedSearch {
                     self.index.record_title(content_id, bundle.title.clone());
                     self.index.index_bundle(content_id, &bundle);
                 }
-                if let Some(waiter) = self.pending_fetches.lock().unwrap().remove(&content_id) {
-                    let _ = waiter.send(bundle_bytes);
+                if let Some(fetch) = self.pending_fetches.lock().unwrap().remove(&content_id) {
+                    let _ = fetch.done.send(Some(bundle_bytes));
                 }
             }
 
@@ -568,6 +710,109 @@ impl DistributedSearch {
         let _ = self.engine.send_to_addr(from, response);
     }
 
+    /// Send artifact bytes, or "not found" when they are too large to send.
+    fn send_artifact(&self, to: SocketAddr, content_id: ContentId, bundle_bytes: Vec<u8>) {
+        let response = NetworkMessage::ArtifactResponse {
+            content_id,
+            bundle_bytes,
+        };
+        if self.engine.send_to_addr(to, response).is_err() {
+            self.send_not_found(to, content_id);
+        }
+    }
+
+    fn send_not_found(&self, to: SocketAddr, content_id: ContentId) {
+        let _ = self.engine.send_to_addr(
+            to,
+            NetworkMessage::ArtifactResponse {
+                content_id,
+                bundle_bytes: Vec::new(),
+            },
+        );
+    }
+
+    /// Search the swarm for a private client and answer in this node's name.
+    /// Spawned: the shard answers arrive through the loop that called this.
+    /// No receipt, so the client's query mints nothing.
+    fn query_for_client(
+        self: &Arc<Self>,
+        from: SocketAddr,
+        client: PublicKey,
+        term: String,
+        query_id: u64,
+        challenge: [u8; 32],
+    ) {
+        let missing = Missing::Term(term.clone());
+        // Postings stored here since the term was found missing still count.
+        if self.on_behalf.is_missing(&missing) && self.index.postings_wire(&term).is_empty() {
+            let response = self.sign_shard_response(term, query_id, challenge, Vec::new(), None);
+            let _ = self.engine.send_to_addr(from, response);
+            return;
+        }
+        // Over the limit the query is dropped: the client reports it as
+        // unanswered rather than as having no results.
+        let Some(slot) = self.on_behalf.admit(client) else {
+            return;
+        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let outcome = service.query_term(&term).await;
+            // Replicas repeat each other: one posting per document.
+            let mut postings: Vec<PostingWire> = Vec::new();
+            let mut seen: HashMap<ContentId, usize> = HashMap::new();
+            for posting in outcome.postings {
+                match seen.get(&posting.content_id) {
+                    Some(&at) => {
+                        let kept = &mut postings[at];
+                        kept.term_frequency = kept.term_frequency.max(posting.term_frequency);
+                    }
+                    None => {
+                        seen.insert(posting.content_id, postings.len());
+                        postings.push(posting);
+                    }
+                }
+            }
+            if postings.is_empty() && outcome.answered == outcome.expected {
+                service.on_behalf.remember_missing(missing);
+            }
+            let response = service.sign_shard_response(term, query_id, challenge, postings, None);
+            let _ = service.engine.send_to_addr(from, response);
+        });
+    }
+
+    /// Fetch an artifact from the swarm for a private client. Callers asking
+    /// for one content id share a single fetch.
+    fn fetch_for_client(
+        self: &Arc<Self>,
+        from: SocketAddr,
+        client: PublicKey,
+        content_id: ContentId,
+    ) {
+        let missing = Missing::Artifact(content_id);
+        if self.on_behalf.is_missing(&missing) {
+            self.send_not_found(from, content_id);
+            return;
+        }
+        let Some(slot) = self.on_behalf.admit(client) else {
+            return;
+        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let _slot = slot;
+            match service
+                .fetch_within(&content_id, ON_BEHALF_FETCH_TIMEOUT)
+                .await
+            {
+                Some(bytes) => service.send_artifact(from, content_id, bytes),
+                None => {
+                    service.on_behalf.remember_missing(missing);
+                    service.send_not_found(from, content_id);
+                }
+            }
+        });
+    }
+
     /// Build (and meter) a signed shard response. Shared by the direct and
     /// onion-delivered paths so a private query mints the same proof of service
     /// as a direct one.
@@ -584,6 +829,19 @@ impl DistributedSearch {
             let results: Vec<ContentId> = postings.iter().map(|p| p.content_id).collect();
             Some(QueryReceipt::sign(&self.keypair, &term, results, challenge))
         };
+        self.sign_shard_response(term, query_id, challenge, postings, receipt)
+    }
+
+    /// Sign `postings` as this node's answer; a `receipt` is metered and
+    /// minted.
+    fn sign_shard_response(
+        &self,
+        term: String,
+        query_id: u64,
+        challenge: [u8; 32],
+        postings: Vec<PostingWire>,
+        receipt: Option<QueryReceipt>,
+    ) -> NetworkMessage {
         // One excerpt per distinct document, not per term. Shards that only
         // learned postings (or old peers) simply contribute no snippet and the
         // requester falls back to the title.
@@ -796,11 +1054,12 @@ impl DistributedSearch {
             send_query(*address);
         }
 
-        let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.engine.timeout(QUERY_TIMEOUT);
         let retry_at = tokio::time::Instant::now() + QUERY_RETRY_DELAY;
         let mut heard: HashSet<PublicKey> = HashSet::new();
         let mut answered: HashSet<PublicKey> = HashSet::new();
-        let mut retried = false;
+        // A private node's stream to its gateway loses nothing to retry.
+        let mut retried = self.engine.is_private();
         loop {
             if heard.len() == outcome.expected || answered.len() == outcome.expected {
                 break;
@@ -929,6 +1188,10 @@ impl DistributedSearch {
     /// Like [`Self::query_private`], plus shard coverage for a partial-result
     /// warning.
     pub async fn query_private_report(&self, query: &str) -> Result<SearchReport, PrivacyError> {
+        // Private mode has no circuits: the gateway does the lookup.
+        if self.engine.is_private() {
+            return Ok(self.query_report(query).await);
+        }
         // A young swarm has not gossiped yet, so a relay may not know the
         // next hop of the circuit it is asked to forward. Hand every direct
         // peer the table first (the same message the periodic loop sends),
@@ -1122,6 +1385,12 @@ impl DistributedSearch {
     pub async fn fetch_private(&self, content_id: &ContentId) -> Result<Vec<u8>, PrivacyError> {
         if let Some(bytes) = self.host.get(content_id) {
             return Ok(bytes);
+        }
+        // Private mode has no circuits: the gateway sends the whole artifact.
+        if self.engine.is_private() {
+            return self.fetch(content_id).await.ok_or_else(|| {
+                PrivacyError::RequestFailed(format!("the gateway could not supply {content_id}"))
+            });
         }
         let mut peers = privacy::direct_peers(&self.engine);
         if peers.len() < 3 {
@@ -1336,6 +1605,11 @@ impl DistributedSearch {
     /// Retrieve a bundle by content id: from the local host if present,
     /// otherwise from any peer. Fetched bundles are cached and indexed.
     pub async fn fetch(&self, content_id: &ContentId) -> Option<Vec<u8>> {
+        self.fetch_within(content_id, self.engine.timeout(FETCH_TIMEOUT))
+            .await
+    }
+
+    async fn fetch_within(&self, content_id: &ContentId, wait: Duration) -> Option<Vec<u8>> {
         if let Some(bytes) = self.host.get(content_id) {
             return Some(bytes);
         }
@@ -1343,21 +1617,47 @@ impl DistributedSearch {
         if peers.is_empty() {
             return None;
         }
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        self.pending_fetches.lock().unwrap().insert(*content_id, tx);
-        for address in &peers {
-            let _ = self.engine.send_to_addr(
-                *address,
-                NetworkMessage::FetchArtifact {
-                    content_id: *content_id,
-                },
-            );
+        // The first caller asks the peers; later ones wait for its answer.
+        let (mut rx, first) = {
+            let mut pending = self.pending_fetches.lock().unwrap();
+            match pending.get(content_id) {
+                Some(fetch) => (fetch.done.subscribe(), false),
+                None => {
+                    let (done, rx) = broadcast::channel(1);
+                    pending.insert(
+                        *content_id,
+                        PendingFetch {
+                            done,
+                            asked: peers.len(),
+                            missed: HashSet::new(),
+                        },
+                    );
+                    (rx, true)
+                }
+            }
+        };
+        if first {
+            for address in &peers {
+                let _ = self.engine.send_to_addr(
+                    *address,
+                    NetworkMessage::FetchArtifact {
+                        content_id: *content_id,
+                    },
+                );
+            }
         }
-        let result = match tokio::time::timeout(FETCH_TIMEOUT, rx.recv()).await {
-            Ok(Some(bytes)) => Some(bytes),
+        let result = match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Ok(bytes)) => bytes,
             _ => None,
         };
-        self.pending_fetches.lock().unwrap().remove(content_id);
+        drop(rx);
+        let mut pending = self.pending_fetches.lock().unwrap();
+        if pending
+            .get(content_id)
+            .is_some_and(|fetch| fetch.done.receiver_count() == 0)
+        {
+            pending.remove(content_id);
+        }
         result
     }
 }
@@ -1402,6 +1702,31 @@ mod tests {
         // Before start(), local_addr is None, so only peers would appear; with
         // no peers the responsible set is empty but must not panic.
         assert!(service.responsible_nodes(&search::shard_id("x")).len() <= SHARD_REPLICATION);
+    }
+
+    #[test]
+    fn on_behalf_lookups_are_capped_and_misses_remembered() {
+        let key = Keypair::generate().public;
+        let limits = OnBehalf::shared(key);
+        assert!(Arc::ptr_eq(&limits, &OnBehalf::shared(key)));
+
+        let client = Keypair::generate().public;
+        let mut slots: Vec<_> = (0..ON_BEHALF_PER_CLIENT)
+            .map(|_| limits.admit(client).expect("under the client cap"))
+            .collect();
+        assert!(limits.admit(client).is_none(), "per-client cap");
+        while slots.len() < ON_BEHALF_TOTAL {
+            let other = Keypair::generate().public;
+            slots.push(limits.admit(other).expect("under the total cap"));
+        }
+        assert!(limits.admit(Keypair::generate().public).is_none());
+        slots.clear();
+        assert!(limits.admit(client).is_some(), "slots are returned");
+
+        let missing = Missing::Term("x".to_string());
+        assert!(!limits.is_missing(&missing));
+        limits.remember_missing(missing.clone());
+        assert!(limits.is_missing(&missing));
     }
 
     #[test]

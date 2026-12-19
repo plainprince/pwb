@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use pwb_core::crypto::{ContentId, Keypair, PublicKey, Signature};
 use pwb_core::discovery::unix_time;
 use pwb_core::net::{
-    blog_entry_sign_message, BlogEntryWire, NetworkMessage, NodeEngine, BLOG_ENTRY_HOPS,
+    blog_entry_sign_message, BlogEntryWire, NetworkMessage, NodeEngine, SendFlags, BLOG_ENTRY_HOPS,
     BLOG_HISTORY_MAX, MAX_BLOG_TEXT, MAX_BLOG_TITLE,
 };
 use rand::rngs::OsRng;
@@ -480,6 +480,18 @@ impl BlogService {
     /// everything here re-checks what it relies on, because the feed is shown
     /// to a user.
     fn handle(&self, from: SocketAddr, message: NetworkMessage) {
+        // A gateway keeps the feed for its private clients, who otherwise
+        // have nobody to catch up from.
+        if matches!(
+            message,
+            NetworkMessage::BlogSubscribe {
+                subscribed: true,
+                ..
+            } | NetworkMessage::BlogSync { .. }
+        ) && self.engine.gateway_client_at(from).is_some()
+        {
+            let _ = self.subscribe();
+        }
         match message {
             NetworkMessage::BlogEntry(entry) => self.on_entry(from, entry),
             NetworkMessage::BlogSubscribe { sender, subscribed } => {
@@ -528,7 +540,7 @@ impl BlogService {
         next.hops -= 1;
         for peer in self
             .engine
-            .gossip_targets(Some(from), pwb_core::net::GOSSIP_FANOUT)
+            .flood_targets(Some(from), pwb_core::net::GOSSIP_FANOUT)
         {
             let _ = self
                 .engine
@@ -609,17 +621,29 @@ impl BlogService {
         if !self.state.lock().unwrap().subscribed {
             return;
         }
-        let mut changed = false;
+        let mut added = Vec::new();
         for entry in entries {
             if !entry.verify() {
                 continue;
             }
-            if self.record(entry) {
-                changed = true;
+            if self.record(entry.clone()) {
+                added.push(entry);
             }
         }
-        if changed {
+        if !added.is_empty() {
             self.version.fetch_add(1, Ordering::Relaxed);
+            // A gateway that just subscribed for a client learns the older
+            // entries after it answered; pass them on. A fanout of zero
+            // leaves the private clients alone in the list.
+            let clients = self.engine.flood_targets(None, 0);
+            self.engine.send_to_each(
+                &clients,
+                NetworkMessage::BlogHistory {
+                    sender: self.local,
+                    entries: added,
+                },
+                SendFlags::EMPTY,
+            );
         }
     }
 
