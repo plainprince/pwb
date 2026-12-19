@@ -5,7 +5,8 @@
 //!   resolved into the JS promise on the main thread by
 //!   [`crate::js_runtime::poll_async_ops`]. CORS is enforced by default (see
 //!   [`cors_validate`]); build with `--features permissive-cors` to opt out for
-//!   local development.
+//!   local development. Both it and `WebSocket` may only reach public
+//!   addresses (see `egress`).
 //! - `WebSocket` — one background thread per connection (tungstenite); inbound
 //!   events are queued like fetch, outbound messages are pushed through a
 //!   shared per-connection queue the thread drains.
@@ -19,11 +20,15 @@
 //! - `crypto`/`btoa`/`atob`/`performance.now` — random bytes, UUIDs, base64,
 //!   and a monotonic millisecond clock.
 
+pub(crate) mod egress;
 mod network;
 mod platform;
 mod state;
 mod storage;
 mod timers;
+
+#[cfg(test)]
+mod network_tests;
 
 #[cfg(test)]
 mod tests;

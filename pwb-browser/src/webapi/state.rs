@@ -1,6 +1,7 @@
 //! Per-session Web API state, async event queue, and detached DOM bookkeeping.
 
 use crate::dom::DomNode;
+use crate::webapi::egress::NetPolicy;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -80,6 +81,8 @@ pub struct WebApiState {
     pub async_queue: Arc<Mutex<VecDeque<AsyncEvent>>>,
     /// Outbound WebSocket messages waiting for each connection's thread.
     pub(crate) ws_outbound: Arc<Mutex<HashMap<u64, VecDeque<WsOutbound>>>>,
+    /// Where `fetch` and `WebSocket` may connect.
+    pub(crate) net_policy: NetPolicy,
     local_loaded: Rc<Cell<bool>>,
 }
 
@@ -92,6 +95,7 @@ impl WebApiState {
             detached: Rc::new(RefCell::new(HashMap::new())),
             async_queue: Arc::new(Mutex::new(VecDeque::new())),
             ws_outbound: Arc::new(Mutex::new(HashMap::new())),
+            net_policy: NetPolicy::default(),
             local_loaded: Rc::new(Cell::new(false)),
         }
     }
