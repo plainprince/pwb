@@ -473,8 +473,8 @@ impl Shell {
 /// (`$HOME`, `$USERPROFILE`, or `%HOMEDRIVE%%HOMEPATH%`) so tabs and
 /// bookmarks survive on Windows too.
 pub fn default_session_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PWB_DATA") {
-        return Some(PathBuf::from(dir).join("session.json"));
+    if let Some(dir) = crate::profile::data_override() {
+        return Some(dir.join("session.json"));
     }
     pwb_core::paths::home_dir().map(|home| home.join(".pwb").join("session.json"))
 }

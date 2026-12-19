@@ -1139,8 +1139,8 @@ impl ThemeStore {
     /// `$PWB_DATA/themes`, else `~/.pwb/themes` — the same data directory the
     /// session and storage already use.
     pub fn discover() -> Self {
-        let dir = if let Some(dir) = std::env::var_os("PWB_DATA") {
-            PathBuf::from(dir).join("themes")
+        let dir = if let Some(dir) = crate::profile::data_override() {
+            dir.join("themes")
         } else {
             pwb_core::paths::home_dir()
                 .map(|home| home.join(".pwb").join("themes"))

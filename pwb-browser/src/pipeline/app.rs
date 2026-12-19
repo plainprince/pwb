@@ -609,9 +609,14 @@ impl BrowserApp {
     /// back to [`BrowserApp::start_domain_resolve`].
     pub(super) fn navigate_to(&mut self, url: &str) -> bool {
         if is_register_target(url) {
+            // A private node cannot claim: nothing is debited or recorded.
+            let unavailable = (self.privacy == PrivacyMode::Gateway)
+                .then_some("Claims are unavailable in private mode.");
             let bytes = match register_claim_of(url) {
-                Some((domain, cid)) => self.domain.claim_and_render(&self.host, &domain, &cid),
-                None => self.domain.render_view(&self.host, None, None),
+                Some((domain, cid)) if unavailable.is_none() => {
+                    self.domain.claim_and_render(&self.host, &domain, &cid)
+                }
+                _ => self.domain.render_view(&self.host, None, unavailable),
             };
             if let Err(error) = self.install_bundle(&bytes) {
                 self.show_error_page("cannot open page", &error);
@@ -963,7 +968,17 @@ impl BrowserApp {
             let (tx, rx) = std::sync::mpsc::channel();
             self.pending_page = Some(rx);
             let domain = Arc::clone(&self.domain);
+            let privacy = self.privacy;
             self.runtime.spawn(async move {
+                if privacy == PrivacyMode::Gateway {
+                    let bytes = render_message_bundle(
+                        "connect unavailable",
+                        "Connecting to a peer is unavailable in private mode: it would reveal your address.",
+                    )
+                    .serialize();
+                    let _ = tx.send(("nodes.plain".to_string(), bytes));
+                    return;
+                }
                 let bytes = match domain.dial_link(&link).await {
                     Ok(peer) => render_message_bundle(
                         "peer connected",
@@ -1426,11 +1441,7 @@ impl BrowserApp {
         let cid_hex = cid.to_hex();
         println!(
             "[Content] Fetching {cid_hex} from peers ({})…",
-            if privacy == PrivacyMode::Onion {
-                "onion"
-            } else {
-                "direct"
-            }
+            crate::profile::route_label(privacy)
         );
         self.runtime.spawn(async move {
             let bytes = match privacy {
@@ -1444,7 +1455,7 @@ impl BrowserApp {
                     )
                     .serialize(),
                 },
-                PrivacyMode::Direct => match federation.fetch(&cid).await {
+                PrivacyMode::Direct | PrivacyMode::Gateway => match federation.fetch(&cid).await {
                     Some(bytes) => bytes,
                     None => render_message_bundle(
                         "content unavailable",
@@ -1471,11 +1482,7 @@ impl BrowserApp {
         let name = name.to_string();
         println!(
             "[Domain] Asking the swarm for '{name}' ({})…",
-            if privacy == PrivacyMode::Onion {
-                "onion"
-            } else {
-                "direct"
-            }
+            crate::profile::route_label(privacy)
         );
         self.runtime.spawn(async move {
             let (record, failure) = match privacy {
@@ -1484,7 +1491,7 @@ impl BrowserApp {
                     Ok(None) => (None, None),
                     Err(error) => (None, Some(error.to_string())),
                 },
-                PrivacyMode::Direct => (service.resolve(&name).await, None),
+                PrivacyMode::Direct | PrivacyMode::Gateway => (service.resolve(&name).await, None),
             };
             let bytes = match record {
                 Some(record) => {
@@ -1493,7 +1500,9 @@ impl BrowserApp {
                             .fetch_private(&record.target_content_id)
                             .await
                             .ok(),
-                        PrivacyMode::Direct => federation.fetch(&record.target_content_id).await,
+                        PrivacyMode::Direct | PrivacyMode::Gateway => {
+                            federation.fetch(&record.target_content_id).await
+                        }
                     };
                     match fetched {
                         Some(bytes) => bytes,
@@ -1593,10 +1602,7 @@ impl BrowserApp {
             use std::hash::Hasher;
             hasher.write(bytes);
             let hash = hasher.finish();
-            let dir = std::env::var_os("PWB_STORAGE_DIR")
-                .map(std::path::PathBuf::from)
-                .or_else(|| pwb_core::paths::home_dir().map(|home| home.join(".pwb")))
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let dir = crate::profile::storage_dir();
             *self.dom_handle_render.web.storage_path.borrow_mut() =
                 Some(dir.join(format!("{:016x}.json", hash)));
         }
@@ -1658,11 +1664,7 @@ impl BrowserApp {
         let query = query.to_string();
         println!(
             "[Search] Federated query across the swarm ({}): '{query}'",
-            if privacy == PrivacyMode::Onion {
-                "onion"
-            } else {
-                "direct"
-            }
+            crate::profile::route_label(privacy)
         );
         self.runtime.spawn(async move {
             let bytes = match privacy {
@@ -1687,7 +1689,7 @@ impl BrowserApp {
                     )
                     .serialize(),
                 },
-                PrivacyMode::Direct => {
+                PrivacyMode::Direct | PrivacyMode::Gateway => {
                     let report = federation.query_report(&query).await;
                     let partial = report.partial();
                     let answered = report.shards_answered;

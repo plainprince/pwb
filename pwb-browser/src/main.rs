@@ -11,8 +11,9 @@ use pwb_browser::resolver::{
 };
 use pwb_core::crypto::PublicKey;
 use pwb_core::net::{
-    peer_exchange_loop, prefer_family, resolve_bootstrap_peer, BootstrapPeer, NetworkMessage,
-    NodeConfig, NodeEngine,
+    egress, parse_private_cli, peer_exchange_loop, prefer_family, resolve_bootstrap_peer,
+    BootstrapPeer, NetworkMessage, NodeConfig, NodeEngine, PrivateProfile, BROWSER_CLI,
+    GATEWAY_CONNECT_TIMEOUT,
 };
 use pwb_core::onion::CoverConfig;
 use pwb_node::domain::{DomainRegistry, DomainService};
@@ -20,6 +21,7 @@ use pwb_node::federation::DistributedSearch;
 use pwb_node::host::ArtifactHost;
 use pwb_node::identity::IdentityManager;
 use pwb_node::join;
+use pwb_node::privacy::PrivacyMode;
 use pwb_node::search::SearchEngine;
 use pwb_node::system::{
     render_message_bundle, render_search_results_bundle_with_status, NetworkSnapshot,
@@ -68,7 +70,7 @@ async fn main() {
     let mut join_signer: Option<PublicKey> = None;
     let mut no_join = false;
     let mut require_join_signature = false;
-    let mut privacy = pwb_node::privacy::PrivacyMode::Onion;
+    let mut privacy = PrivacyMode::Onion;
     let mut cover_traffic = false;
     let mut identity_path: Option<PathBuf> = None;
     let mut listen_arg: Option<String> = None;
@@ -81,8 +83,22 @@ async fn main() {
         std::process::exit(0);
     }
 
+    // Decide between a public and a private start before anything else. A
+    // private start that cannot be honoured exits: it never turns public.
+    let env_var = |name: &str| env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let private = parse_private_cli(&args[1..], &env_var, &BROWSER_CLI).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    });
+    if private.is_some() {
+        egress::forbid_direct();
+    }
+
     while i < args.len() {
         match args[i].as_str() {
+            // Already read by `parse_private_cli`.
+            "--private" => i += 1,
+            "--gateway" | "--proxy" => i += 2,
             "-f" | "--file" => {
                 if i + 1 < args.len() {
                     target = format!("file.pwb/{}", args[i + 1]);
@@ -156,7 +172,7 @@ async fn main() {
                 }
             }
             "--direct" => {
-                privacy = pwb_node::privacy::PrivacyMode::Direct;
+                privacy = PrivacyMode::Direct;
                 i += 1;
             }
             "--cover-traffic" => {
@@ -213,10 +229,35 @@ async fn main() {
         }
     }
 
+    let profile = private.as_ref().map(|startup| {
+        privacy = PrivacyMode::Gateway;
+        let profile = PrivateProfile::resolve(
+            pwb_core::paths::home_dir().as_deref(),
+            identity_path.clone(),
+            None,
+            &env_var,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        });
+        pwb_browser::profile::use_private(profile.data.clone());
+        for notice in &startup.notices {
+            eprintln!("[Private] {notice}");
+        }
+        if env_var("PWB_STORAGE_DIR").is_some() {
+            eprintln!("[Private] PWB_STORAGE_DIR is ignored in private mode");
+        }
+        profile
+    });
+
     println!("PlainWeb Layer 2 Runtime Browser (pwb-browser)");
     println!("Resolving target / URI: {}", target);
 
-    let identity_path = identity_path
+    let identity_path = profile
+        .as_ref()
+        .map(|profile| profile.identity.clone())
+        .or(identity_path)
         .or_else(IdentityManager::default_identity_path)
         .expect("no identity path available (set PWB_IDENTITY, or a home directory via $HOME / %USERPROFILE%)");
     let identity = Arc::new(IdentityManager::load_or_create(&identity_path));
@@ -224,8 +265,9 @@ async fn main() {
     println!(
         "  Remote Lookups           : {} (search, content, and .pwb resolution)",
         match privacy {
-            pwb_node::privacy::PrivacyMode::Onion => "onion, 3 hops (default; --direct opts out)",
-            pwb_node::privacy::PrivacyMode::Direct => "direct (your address is visible)",
+            PrivacyMode::Onion => "onion, 3 hops (default; --direct opts out)",
+            PrivacyMode::Direct => "direct (your address is visible)",
+            PrivacyMode::Gateway => "private gateway over the proxy (it sees what you ask for)",
         }
     );
 
@@ -234,8 +276,10 @@ async fn main() {
     // the node's default directory would let two live processes append to the
     // same ledger and flush the same index; `PWB_DATA` still points both at
     // one directory deliberately.
-    let data_dir = std::env::var_os("PWB_DATA")
-        .map(PathBuf::from)
+    let data_dir = profile
+        .as_ref()
+        .map(|profile| profile.data.clone())
+        .or_else(|| std::env::var_os("PWB_DATA").map(PathBuf::from))
         .or_else(|| pwb_core::paths::home_dir().map(|home| home.join(".pwb").join("browser")))
         .unwrap_or_else(|| PathBuf::from("pwb-data"));
 
@@ -269,7 +313,7 @@ async fn main() {
     // an IP socket address here. A resolution failure is non-fatal — we simply
     // skip STUN and fall back to the local address.
     let stun_host = stun_server.as_deref().unwrap_or(DEFAULT_STUN_SERVER);
-    let effective_stun_server = if no_stun {
+    let effective_stun_server = if no_stun || private.is_some() {
         None
     } else {
         match tokio::net::lookup_host(stun_host).await {
@@ -287,7 +331,7 @@ async fn main() {
     // `PWB_BOOTSTRAP` environment variable. No fake localhost default: a
     // standalone browser should say so instead of pretending it joined.
     let mut env_bootstrap: Vec<BootstrapPeer> = Vec::new();
-    if let Ok(value) = std::env::var("PWB_BOOTSTRAP") {
+    if let (None, Ok(value)) = (&private, std::env::var("PWB_BOOTSTRAP")) {
         for entry in value
             .split(',')
             .map(str::trim)
@@ -317,7 +361,7 @@ async fn main() {
             }
         }
     }
-    if let Ok(value) = env::var("PWB_JOIN") {
+    if let (None, Ok(value)) = (&private, env::var("PWB_JOIN")) {
         join_sources.extend(
             value
                 .split(',')
@@ -337,7 +381,7 @@ async fn main() {
 
     // `--no-join` only suppresses the implicit default; an explicit --join /
     // PWB_JOIN source is still honoured.
-    if !no_join && join_sources.is_empty() && !explicit_bootstrap {
+    if private.is_none() && !no_join && join_sources.is_empty() && !explicit_bootstrap {
         join_sources.push(join::DEFAULT_JOIN_URL.to_string());
     }
     if !join_sources.is_empty() {
@@ -392,16 +436,24 @@ async fn main() {
             }
         }
     }
-    println!("  Listening on             : {}", listen_addr);
-    let config = NodeConfig {
-        listen_addr,
-        keypair: identity.keypair.clone(),
-        bootstrap_peers: effective_bootstrap.clone(),
-        stun_server: effective_stun_server,
-        max_peers: 100,
-        heartbeat_interval: Duration::from_secs(30),
+    let engine = match &private {
+        Some(startup) => NodeEngine::new_private(identity.keypair.clone(), startup.config.clone())
+            .unwrap_or_else(|error| {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }),
+        None => {
+            println!("  Listening on             : {}", listen_addr);
+            NodeEngine::new(NodeConfig {
+                listen_addr,
+                keypair: identity.keypair.clone(),
+                bootstrap_peers: effective_bootstrap.clone(),
+                stun_server: effective_stun_server,
+                max_peers: 100,
+                heartbeat_interval: Duration::from_secs(30),
+            })
+        }
     };
-    let engine = NodeEngine::new(config);
     if cover_traffic {
         engine.enable_cover_traffic(CoverConfig::default());
     }
@@ -413,80 +465,94 @@ async fn main() {
         );
     }
 
-    let own_addr = engine
-        .local_addr()
-        .expect("engine socket bound after start")
-        .expect("local socket address");
-    println!("  Network Listen Address   : {}", own_addr);
+    let mut px_handle = None;
+    if private.is_some() {
+        println!("[Private] Connecting to a gateway through the proxy…");
+        match engine.connect_gateways(GATEWAY_CONNECT_TIMEOUT).await {
+            Ok(gateways) if !gateways.is_empty() => {
+                println!("[Private] Connected to {} gateway(s)", gateways.len());
+            }
+            _ => {
+                eprintln!("Error: no gateway answered; private mode never connects directly");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let own_addr = engine
+            .local_addr()
+            .expect("engine socket bound after start")
+            .expect("local socket address");
+        println!("  Network Listen Address   : {}", own_addr);
 
-    if let Some(public_addr) = engine.public_addr() {
-        println!("  Network Public Address   : {}  (via STUN)", public_addr);
-    } else if effective_stun_server.is_some() {
-        println!("  Network Public Address   : (STUN query failed; using local address)");
-    }
+        if let Some(public_addr) = engine.public_addr() {
+            println!("  Network Public Address   : {}  (via STUN)", public_addr);
+        } else if effective_stun_server.is_some() {
+            println!("  Network Public Address   : (STUN query failed; using local address)");
+        }
 
-    if let Some(discovery) = engine.discovery_addr() {
-        println!(
-            "  LAN Discovery           : {} (broadcast + multicast)",
-            discovery
-        );
-    }
-
-    // Join the swarm through one randomly drawn bootstrap/rendezvous peer and
-    // keep it only if it answered a liveness probe; the others are dialled
-    // only as failover, so a shared seed list is not hit by every client at
-    // once.
-    let connected = engine.connect_bootstrap_verified().await;
-    if !connected.is_empty() {
-        println!("[Network] Joined via {} bootstrap peer(s)", connected.len());
-        for peer in &connected {
+        if let Some(discovery) = engine.discovery_addr() {
             println!(
-                "    -> {} at {}",
-                &peer.public_key.to_hex()[..8],
-                peer.address
+                "  LAN Discovery           : {} (broadcast + multicast)",
+                discovery
             );
         }
-    } else if !effective_bootstrap.is_empty() {
-        println!("[Network] No bootstrap peers reachable; running standalone.");
-    } else {
-        println!("[Network] No bootstrap peers configured; LAN discovery only.");
-    }
 
-    // Generate the connection link using the public (STUN'd) address when
-    // available, falling back to the local bound address.
-    let own_link = engine.generate_connection_link();
-    println!("\n[Network] Your connection link:");
-    println!("  {}", own_link);
-
-    // If a connection link was passed on the command line, dial it.
-    if let Some(target_link) = connect_target {
-        println!(
-            "\n[Network] Launching connection to peer via link: {}",
-            target_link
-        );
-        match NodeEngine::parse_connection_link(&target_link) {
-            Some((addr, pubkey)) => match engine
-                .dial_resilient(addr, pubkey, Duration::from_secs(2))
-                .await
-            {
-                Ok(peer) => println!(
-                    "[Network] Connected to peer {} at {} (reputation 0)",
-                    peer.public_key, peer.address
-                ),
-                Err(e) => eprintln!("[Network] Peer never answered: {:?}", e),
-            },
-            None => eprintln!("[Network] Could not parse connection link"),
+        // Join the swarm through one randomly drawn bootstrap/rendezvous peer and
+        // keep it only if it answered a liveness probe; the others are dialled
+        // only as failover, so a shared seed list is not hit by every client at
+        // once.
+        let connected = engine.connect_bootstrap_verified().await;
+        if !connected.is_empty() {
+            println!("[Network] Joined via {} bootstrap peer(s)", connected.len());
+            for peer in &connected {
+                println!(
+                    "    -> {} at {}",
+                    &peer.public_key.to_hex()[..8],
+                    peer.address
+                );
+            }
+        } else if !effective_bootstrap.is_empty() {
+            println!("[Network] No bootstrap peers reachable; running standalone.");
+        } else {
+            println!("[Network] No bootstrap peers configured; LAN discovery only.");
         }
-    }
 
-    // Background task: periodically gossip the peer table as PeerExchange so
-    // bootstrap/rendezvous nodes advertise known peers and the swarm stays
-    // discoverable.
-    let px_handle = tokio::spawn(peer_exchange_loop(
-        engine.clone(),
-        identity.public_key(),
-        Duration::from_secs(30),
-    ));
+        // Generate the connection link using the public (STUN'd) address when
+        // available, falling back to the local bound address.
+        let own_link = engine.generate_connection_link();
+        println!("\n[Network] Your connection link:");
+        println!("  {}", own_link);
+
+        // If a connection link was passed on the command line, dial it.
+        if let Some(target_link) = connect_target {
+            println!(
+                "\n[Network] Launching connection to peer via link: {}",
+                target_link
+            );
+            match NodeEngine::parse_connection_link(&target_link) {
+                Some((addr, pubkey)) => match engine
+                    .dial_resilient(addr, pubkey, Duration::from_secs(2))
+                    .await
+                {
+                    Ok(peer) => println!(
+                        "[Network] Connected to peer {} at {} (reputation 0)",
+                        peer.public_key, peer.address
+                    ),
+                    Err(e) => eprintln!("[Network] Peer never answered: {:?}", e),
+                },
+                None => eprintln!("[Network] Could not parse connection link"),
+            }
+        }
+
+        // Background task: periodically gossip the peer table as PeerExchange so
+        // bootstrap/rendezvous nodes advertise known peers and the swarm stays
+        // discoverable.
+        px_handle = Some(tokio::spawn(peer_exchange_loop(
+            engine.clone(),
+            identity.public_key(),
+            Duration::from_secs(30),
+        )));
+    }
 
     // Persist artifacts and the search index under the same data directory
     // as `pwb-node`. A browser-hosted claim therefore keeps serving its
@@ -511,6 +577,7 @@ async fn main() {
     let domain_persist = Some(
         std::env::var("PWB_DOMAIN_FILE")
             .ok()
+            .filter(|_| private.is_none())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("domains.json")),
     );
@@ -581,61 +648,63 @@ async fn main() {
             identity.keypair.clone(),
         )
         .with_ledger(Arc::clone(domain.ledger()))
-        .with_private_mode(privacy == pwb_node::privacy::PrivacyMode::Onion),
+        .with_private_mode(privacy != PrivacyMode::Direct),
     );
     let federation_handle = tokio::spawn(Arc::clone(&federation).run());
 
     // Answer onion-delivered read-only requests from the embedded node. This
     // makes a browser a useful relay/exit too, not just a client: without it a
     // swarm of browsers could not serve private searches to one another.
-    let onion_identity = Arc::clone(&identity);
-    let onion_search = Arc::clone(&search);
-    let onion_host = Arc::clone(&host);
-    let onion_registry = Arc::clone(&registry);
-    let onion_ledger = Arc::clone(domain.ledger());
-    let onion_federation = Arc::clone(&federation);
-    let onion_domain = Arc::clone(&domain);
-    let onion_engine = engine.clone();
-    let onion_handle = tokio::spawn(async move {
-        let mut inbound = onion_engine.subscribe_onion_requests();
-        while let Some(request) = inbound.recv().await {
-            if !request.can_reply() {
-                continue;
+    // A private node is never a relay or exit, so it has no handler.
+    let onion_handle = private.is_none().then(|| {
+        let onion_identity = Arc::clone(&identity);
+        let onion_search = Arc::clone(&search);
+        let onion_host = Arc::clone(&host);
+        let onion_registry = Arc::clone(&registry);
+        let onion_ledger = Arc::clone(domain.ledger());
+        let onion_federation = Arc::clone(&federation);
+        let onion_domain = Arc::clone(&domain);
+        let onion_engine = engine.clone();
+        tokio::spawn(async move {
+            let mut inbound = onion_engine.subscribe_onion_requests();
+            while let Some(request) = inbound.recv().await {
+                if !request.can_reply() {
+                    continue;
+                }
+                let response = match &request.message {
+                    NetworkMessage::SearchQuery { .. } | NetworkMessage::FetchArtifact { .. } => {
+                        let registry = onion_registry.lock().unwrap();
+                        let handler = SystemDomainHandler::new(
+                            &onion_search,
+                            &onion_host,
+                            &registry,
+                            &onion_identity,
+                            onion_ledger.balance(),
+                        );
+                        handler.handle_message(request.message.clone())
+                    }
+                    NetworkMessage::ShardQuery { .. } => onion_federation
+                        .answer_private_shard_query(&request.message, request.sender),
+                    NetworkMessage::FetchArtifactChunk { .. } => {
+                        onion_federation.answer_private_fetch_chunk(&request.message)
+                    }
+                    NetworkMessage::DomainQuery { .. } => {
+                        onion_domain.answer_private_domain_query(&request.message, request.sender)
+                    }
+                    _ => None,
+                };
+                if let Some(response) = response {
+                    let _ = onion_engine.send_onion_reply(&request, &response);
+                }
             }
-            let response = match &request.message {
-                NetworkMessage::SearchQuery { .. } | NetworkMessage::FetchArtifact { .. } => {
-                    let registry = onion_registry.lock().unwrap();
-                    let handler = SystemDomainHandler::new(
-                        &onion_search,
-                        &onion_host,
-                        &registry,
-                        &onion_identity,
-                        onion_ledger.balance(),
-                    );
-                    handler.handle_message(request.message.clone())
-                }
-                NetworkMessage::ShardQuery { .. } => {
-                    onion_federation.answer_private_shard_query(&request.message, request.sender)
-                }
-                NetworkMessage::FetchArtifactChunk { .. } => {
-                    onion_federation.answer_private_fetch_chunk(&request.message)
-                }
-                NetworkMessage::DomainQuery { .. } => {
-                    onion_domain.answer_private_domain_query(&request.message, request.sender)
-                }
-                _ => None,
-            };
-            if let Some(response) = response {
-                let _ = onion_engine.send_onion_reply(&request, &response);
-            }
-        }
+        })
     });
 
     // Re-announce artifacts persisted from previous sessions so peers can
     // fetch content behind an existing `.pwb` claim after a restart. In onion
     // mode this would publish the user's browsing history under their identity,
     // so it is a direct-mode-only behaviour.
-    if privacy == pwb_node::privacy::PrivacyMode::Direct {
+    if privacy == PrivacyMode::Direct {
         for (content_id, title) in host.artifacts() {
             let _ = engine.broadcast_gossip(
                 NetworkMessage::gossip_announce(&identity.keypair, content_id, title),
@@ -663,14 +732,10 @@ async fn main() {
     let bytes = if let Some(query) = search_query_of(&target) {
         println!(
             "[Search] Federated query across the swarm ({}): '{query}'",
-            if privacy == pwb_node::privacy::PrivacyMode::Onion {
-                "onion"
-            } else {
-                "direct"
-            }
+            pwb_browser::profile::route_label(privacy)
         );
         match privacy {
-            pwb_node::privacy::PrivacyMode::Onion => {
+            PrivacyMode::Onion => {
                 match federation.query_private_report(&query).await {
                     Ok(report) => {
                         let partial = report.partial();
@@ -693,7 +758,7 @@ async fn main() {
                     .serialize(),
                 }
             }
-            pwb_node::privacy::PrivacyMode::Direct => {
+            PrivacyMode::Direct | PrivacyMode::Gateway => {
                 let report = federation.query_report(&query).await;
                 let partial = report.partial();
                 let answered = report.shards_answered;
@@ -711,7 +776,9 @@ async fn main() {
         }
     } else if is_register_target(&target) {
         // The live claim console, backed by this node's domain service.
-        domain.render_view(&host, None, None)
+        let unavailable =
+            (privacy == PrivacyMode::Gateway).then_some("Claims are unavailable in private mode.");
+        domain.render_view(&host, None, unavailable)
     } else {
         let local = {
             let registry = registry.lock().unwrap();
@@ -741,7 +808,7 @@ async fn main() {
                 // Publishing a visited page broadcasts the bundle and this
                 // browser's identity; onion mode leaves that to a deliberate
                 // host action instead of every navigation.
-                if privacy == pwb_node::privacy::PrivacyMode::Direct && !is_system_target(&target) {
+                if privacy == PrivacyMode::Direct && !is_system_target(&target) {
                     federation.index_and_publish(&b);
                 }
                 b
@@ -752,30 +819,28 @@ async fn main() {
                 let remote = if let Some(cid) = content_id_of(&target) {
                     println!("[Content] {cid} not local; fetching from the swarm…");
                     match privacy {
-                        pwb_node::privacy::PrivacyMode::Onion => {
-                            federation.fetch_private(&cid).await.ok()
-                        }
-                        pwb_node::privacy::PrivacyMode::Direct => federation.fetch(&cid).await,
+                        PrivacyMode::Onion => federation.fetch_private(&cid).await.ok(),
+                        PrivacyMode::Direct | PrivacyMode::Gateway => federation.fetch(&cid).await,
                     }
                 } else {
                     match pwb_name_of(&target) {
                         Some(name) => {
                             println!("[Domain] '{name}' not local; asking the swarm…");
                             let record = match privacy {
-                                pwb_node::privacy::PrivacyMode::Onion => {
+                                PrivacyMode::Onion => {
                                     domain.resolve_private(&name).await.ok().flatten()
                                 }
-                                pwb_node::privacy::PrivacyMode::Direct => {
+                                PrivacyMode::Direct | PrivacyMode::Gateway => {
                                     domain.resolve(&name).await
                                 }
                             };
                             match record {
                                 Some(record) => match privacy {
-                                    pwb_node::privacy::PrivacyMode::Onion => federation
+                                    PrivacyMode::Onion => federation
                                         .fetch_private(&record.target_content_id)
                                         .await
                                         .ok(),
-                                    pwb_node::privacy::PrivacyMode::Direct => {
+                                    PrivacyMode::Direct | PrivacyMode::Gateway => {
                                         federation.fetch(&record.target_content_id).await
                                     }
                                 },
@@ -787,7 +852,7 @@ async fn main() {
                 };
                 match remote {
                     Some(b) => {
-                        if privacy == pwb_node::privacy::PrivacyMode::Direct {
+                        if privacy == PrivacyMode::Direct {
                             federation.index_and_publish(&b);
                         }
                         b
@@ -798,7 +863,7 @@ async fn main() {
                             "page unavailable",
                             &format!(
                                 "PlainWeb could not resolve '{target}'{}.",
-                                if privacy == pwb_node::privacy::PrivacyMode::Onion {
+                                if privacy == PrivacyMode::Onion {
                                     " through an onion circuit (no direct fallback)"
                                 } else {
                                     ""
@@ -839,12 +904,16 @@ async fn main() {
     let _ = identity.save(&identity_path);
 
     federation_handle.abort();
-    onion_handle.abort();
+    if let Some(handle) = onion_handle {
+        handle.abort();
+    }
     domain_handle.abort();
     chat_handle.abort();
     room_handle.abort();
     blog_handle.abort();
-    px_handle.abort();
+    if let Some(handle) = px_handle {
+        handle.abort();
+    }
     engine.stop().await;
     println!("[Network] Node stopped.");
 }
@@ -899,6 +968,13 @@ fn print_help() {
     println!(
         "                          (default: off; failures still print to stderr and DevTools)"
     );
+    println!(
+        "      --private          Reach the network only through gateways over a SOCKS5 proxy (or PWB_PRIVATE=1)"
+    );
+    println!(
+        "      --gateway <host:port>/<hex_pubkey>  Gateway to use with --private (repeatable, up to 3; or PWB_GATEWAY)"
+    );
+    println!("      --proxy <ip:port>  SOCKS5 proxy for --private (default: 127.0.0.1:9050, Tor)");
     println!("  -h, --help           Show this help message");
     println!();
     println!(

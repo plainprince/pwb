@@ -87,16 +87,14 @@ pub fn build_browser_app(
 
     // `localStorage` persists per bundle to `~/.pwb/<bundle-hash>.json`, keyed
     // by a short hash of the bundle bytes so different sites keep separate
-    // storage. Override with `PWB_STORAGE_DIR` for tests.
+    // storage. Override with `PWB_STORAGE_DIR` for tests; private mode keeps
+    // these under its own profile.
     {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         use std::hash::Hasher;
         hasher.write(bundle_bytes);
         let hash = hasher.finish();
-        let dir = std::env::var_os("PWB_STORAGE_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| pwb_core::paths::home_dir().map(|home| home.join(".pwb")))
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = crate::profile::storage_dir();
         *dom_handle.web.storage_path.borrow_mut() = Some(dir.join(format!("{:016x}.json", hash)));
     }
 

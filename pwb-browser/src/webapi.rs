@@ -33,6 +33,25 @@ mod network_tests;
 #[cfg(test)]
 mod tests;
 
+/// The two places a page connection is made, under the default page policy.
+/// Exposed only for `tests/private_latch.rs`: the private-mode latch is
+/// process-wide, so it needs a test binary of its own, and page scripts only
+/// ever see a generic network error.
+#[doc(hidden)]
+pub mod probe {
+    use std::{io, net::TcpStream};
+
+    /// The HTTP client `fetch` and its preflight use.
+    pub fn agent() -> ureq::Agent {
+        super::egress::NetPolicy::default().agent()
+    }
+
+    /// The connection a `WebSocket` is opened over.
+    pub fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+        super::egress::NetPolicy::default().dial(host, port)
+    }
+}
+
 pub use network::{spawn_fetch, ws_close, ws_open, ws_send};
 pub use platform::{
     atob, btoa, performance_now, random_bytes, random_uuid, show_alert, show_confirm, show_prompt,
