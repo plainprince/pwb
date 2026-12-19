@@ -3,6 +3,66 @@
 use pwb_core::spec::{PlainNode, Tag};
 use pwb_core::wire::Bundle;
 
+/// The tree holds the page and, as children of its root, what the browser draws
+/// over it. Node ids say which is which: page ids stay below
+/// [`DEVTOOLS_ID_BASE`], the devtools root is numbered from there, and the
+/// chrome (and error banner) from [`CHROME_ID_BASE`]. Page bindings cannot
+/// descend into a subtree numbered for the browser.
+pub const DEVTOOLS_ID_BASE: usize = 1 << (usize::BITS / 2 + 8);
+/// See [`DEVTOOLS_ID_BASE`].
+pub const CHROME_ID_BASE: usize = DEVTOOLS_ID_BASE * 2;
+
+/// Whether `name` is an attribute that would let a page node pass for, or (on
+/// the root) hide, what the browser draws over the page. The root contains the
+/// chrome, so its box must stay the window.
+pub(crate) fn is_reserved_attribute(name: &str, on_root: bool) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name == "data-devtools"
+        || on_root
+            && matches!(
+                name.as_str(),
+                "display"
+                    | "position"
+                    | "overflow"
+                    | "overflow-x"
+                    | "overflow-y"
+                    | "width"
+                    | "height"
+                    | "min-width"
+                    | "max-width"
+                    | "min-height"
+                    | "max-height"
+                    | "left"
+                    | "right"
+                    | "top"
+                    | "bottom"
+            )
+}
+
+/// Drop reserved attributes from a page tree.
+pub(crate) fn strip_reserved_attributes(node: &mut DomNode, is_root: bool) {
+    node.attributes
+        .retain(|name, _| !is_reserved_attribute(name, is_root));
+    for child in &mut node.children {
+        strip_reserved_attributes(child, false);
+    }
+}
+
+/// Whether the bundle's ids are unique and well inside the page range.
+fn has_page_ids(node: &DomNode, seen: &mut std::collections::HashSet<usize>) -> bool {
+    node.id < DEVTOOLS_ID_BASE / 2
+        && seen.insert(node.id)
+        && node.children.iter().all(|child| has_page_ids(child, seen))
+}
+
+fn renumber(node: &mut DomNode, next: &mut usize) {
+    node.id = *next;
+    *next += 1;
+    for child in &mut node.children {
+        renumber(child, next);
+    }
+}
+
 /// Runtime DOM element representation.
 #[derive(Debug, Clone)]
 pub struct DomNode {
@@ -25,14 +85,24 @@ pub struct Dom {
 
 impl Dom {
     pub fn from_bundle(bundle: &Bundle) -> Self {
-        let root = convert_node(&bundle.root_node);
+        // The bundle is untrusted: it must not claim the browser's id ranges
+        // or markers.
+        let mut root = convert_node(&bundle.root_node);
+        if !has_page_ids(&root, &mut std::collections::HashSet::new()) {
+            renumber(&mut root, &mut 0);
+        }
+        strip_reserved_attributes(&mut root, true);
         Dom {
             title: bundle.title.clone(),
             root,
             components: bundle
                 .components
                 .iter()
-                .map(|(name, body)| (name.clone(), convert_node(body)))
+                .map(|(name, body)| {
+                    let mut body = convert_node(body);
+                    strip_reserved_attributes(&mut body, false);
+                    (name.clone(), body)
+                })
                 .collect(),
             modules: bundle.modules.clone(),
         }
@@ -42,9 +112,17 @@ impl Dom {
     }
 }
 
+/// Whether `id` names `node`, by number or `id` attribute. A browser node's
+/// number is its own: a page cannot take it over with an attribute.
+pub(crate) fn id_matches(node: &DomNode, id: &str) -> bool {
+    node.id.to_string() == id
+        || node.attributes.get("id").is_some_and(|value| value == id)
+            && !id.parse::<usize>().is_ok_and(|n| n >= DEVTOOLS_ID_BASE)
+}
+
 /// Immutable depth-first lookup of a node by its numeric id (or id attribute).
 pub fn find_node_by_id_ref<'a>(node: &'a DomNode, id: &str) -> Option<&'a DomNode> {
-    if node.id.to_string() == id || node.attributes.get("id").map(|s| s == id).unwrap_or(false) {
+    if id_matches(node, id) {
         return Some(node);
     }
     for child in &node.children {

@@ -2,7 +2,9 @@
 
 use rquickjs::{CatchResultExt, Object, Value};
 
-use super::super::core::{get_or_create_context, DomHandle, ExecutionDeadline, JsError};
+use super::super::core::{
+    get_or_create_context, DevtoolsScope, DomHandle, ExecutionDeadline, JsError,
+};
 use super::super::errors::{drain_microtasks, eval_named, report_error};
 use super::{bindings, webapis, wrapper};
 
@@ -13,6 +15,16 @@ use super::{bindings, webapis, wrapper};
 /// use [`execute_script_named`] so the stack names that script instead.
 pub fn execute_script(dom_handle: &DomHandle, script: &str) -> Result<(), JsError> {
     execute_script_named(dom_handle, script, "page.pjs")
+}
+
+/// Run the browser's own devtools code, which may reach the devtools panel.
+pub(crate) fn execute_devtools_script(
+    dom_handle: &DomHandle,
+    script: &str,
+    filename: &str,
+) -> Result<(), JsError> {
+    let _scope = DevtoolsScope::enter();
+    execute_script_named(dom_handle, script, filename)
 }
 
 /// Like [`execute_script`], with the filename QuickJS reports in stack frames.

@@ -19,6 +19,19 @@ fn state_allowing(allowed: &[SocketAddr]) -> WebApiState {
     state
 }
 
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 /// A loopback server that answers every connection with `response` and reports
 /// the request head it saw (empty if the client sent nothing).
 fn serve(response: impl Into<String>) -> (SocketAddr, Receiver<String>) {
@@ -29,15 +42,7 @@ fn serve(response: impl Into<String>) -> (SocketAddr, Receiver<String>) {
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut head = Vec::new();
-            let mut buf = [0u8; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&buf[..n]),
-                }
-            }
-            let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+            let _ = tx.send(read_request(&mut stream));
             let _ = stream.write_all(response.as_bytes());
         }
     });
@@ -170,16 +175,18 @@ fn method_outside_the_allow_list_never_reaches_the_wire() {
 
 #[test]
 fn lower_case_standard_methods_still_work() {
-    let (addr, seen) = serve(OK);
+    let grant = preflight_ok("Access-Control-Allow-Methods: DELETE\r\n");
+    let (addr, seen) = serve_cors(grant, OK);
     let state = state_allowing(&[addr]);
     fetch(&state, &format!("http://{addr}/"), "delete", &[]).expect("DELETE");
-    let request = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = requests(&seen).pop().unwrap();
     assert!(request.starts_with("DELETE / HTTP/1.1\r\n"), "{request}");
 }
 
 #[test]
 fn forbidden_headers_are_dropped_and_origin_is_null() {
-    let (addr, seen) = serve(OK);
+    let grant = preflight_ok("Access-Control-Allow-Headers: x-ok\r\n");
+    let (addr, seen) = serve_cors(grant, OK);
     let state = state_allowing(&[addr]);
     let headers = [
         ("Host", "evil.example"),
@@ -192,7 +199,7 @@ fn forbidden_headers_are_dropped_and_origin_is_null() {
         ("X-Ok", "yes"),
     ];
     fetch(&state, &format!("http://{addr}/"), "POST", &headers).expect("request succeeds");
-    let request = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = requests(&seen).pop().unwrap();
     let request = request.to_ascii_lowercase();
     for forbidden in [
         "evil.example",
@@ -294,5 +301,183 @@ fn websocket_sends_origin_null() {
             .to_ascii_lowercase()
             .contains("\r\norigin: null\r\n"),
         "{request}"
+    );
+}
+
+// Preflight ------------------------------------------------------------------
+
+fn preflight_ok(extra: &str) -> String {
+    format!("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n{extra}\r\n")
+}
+
+/// Like [`serve`], answering `OPTIONS` with `preflight` and the rest with `response`.
+fn serve_cors(preflight: String, response: impl Into<String>) -> (SocketAddr, Receiver<String>) {
+    let response = response.into();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let head = read_request(&mut stream);
+            let reply = if head.starts_with("OPTIONS ") {
+                &preflight
+            } else {
+                &response
+            };
+            let _ = tx.send(head);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (addr, rx)
+}
+
+fn requests(seen: &Receiver<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(request) = seen.recv_timeout(Duration::from_millis(300)) {
+        out.push(request);
+    }
+    out
+}
+
+fn methods(seen: &Receiver<String>) -> Vec<String> {
+    requests(seen)
+        .iter()
+        .map(|r| r.split(' ').next().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+#[cfg(not(feature = "permissive-cors"))]
+fn non_simple_requests_need_a_granting_preflight() {
+    let cases: [(&str, &[(&str, &str)]); 5] = [
+        ("PUT", &[]),
+        ("DELETE", &[]),
+        ("GET", &[("X-Token", "1")]),
+        ("POST", &[("Content-Type", "application/json")]),
+        ("GET", &[("Authorization", "Basic eA==")]),
+    ];
+    for (method, headers) in cases {
+        // No grant: only the preflight is sent.
+        let (addr, seen) = serve_cors(preflight_ok(""), OK);
+        let state = state_allowing(&[addr]);
+        let url = format!("http://{addr}/");
+        assert!(
+            fetch(&state, &url, method, headers).is_err(),
+            "{method} {headers:?}"
+        );
+        let got = methods(&seen);
+        let simple_method = matches!(method, "GET" | "POST");
+        assert_eq!(got, ["OPTIONS"], "{method} {headers:?} {simple_method}");
+    }
+    // `*` does not cover Authorization.
+    let grant =
+        preflight_ok("Access-Control-Allow-Methods: *\r\nAccess-Control-Allow-Headers: *\r\n");
+    let (addr, seen) = serve_cors(grant, OK);
+    let state = state_allowing(&[addr]);
+    let url = format!("http://{addr}/");
+    assert!(fetch(&state, &url, "GET", &[("Authorization", "x")]).is_err());
+    assert_eq!(methods(&seen), ["OPTIONS"]);
+}
+
+#[test]
+#[cfg(not(feature = "permissive-cors"))]
+fn a_granted_preflight_lets_the_request_through() {
+    let grant = preflight_ok(
+        "Access-Control-Allow-Methods: PUT, PATCH\r\nAccess-Control-Allow-Headers: x-token, Content-Type, authorization\r\n",
+    );
+    let (addr, seen) = serve_cors(grant, OK);
+    let state = state_allowing(&[addr]);
+    let headers = [
+        ("X-Token", "1"),
+        ("Content-Type", "application/json"),
+        ("Authorization", "x"),
+    ];
+    fetch(&state, &format!("http://{addr}/"), "PUT", &headers).expect("allowed");
+    let got = requests(&seen);
+    assert_eq!(got.len(), 2, "{got:?}");
+    let preflight = got[0].to_ascii_lowercase();
+    for line in [
+        "options / ",
+        "\r\norigin: null\r\n",
+        "\r\naccess-control-request-method: put\r\n",
+        "\r\naccess-control-request-headers: authorization,content-type,x-token\r\n",
+    ] {
+        assert!(preflight.contains(line), "{line}: {preflight}");
+    }
+    assert!(!preflight.contains("\r\nx-token:"), "{preflight}");
+}
+
+#[test]
+fn simple_requests_are_not_preflighted() {
+    let (addr, seen) = serve(OK);
+    let state = state_allowing(&[addr]);
+    let url = format!("http://{addr}/");
+    for (method, headers) in [
+        ("GET", &[("Accept", "text/html")][..]),
+        ("HEAD", &[][..]),
+        ("POST", &[("Content-Type", "text/plain;charset=UTF-8")][..]),
+    ] {
+        fetch(&state, &url, method, headers).expect(method);
+        assert_eq!(methods(&seen), [method]);
+    }
+}
+
+#[test]
+#[cfg(not(feature = "permissive-cors"))]
+fn redirect_targets_are_preflighted_too() {
+    let grant = preflight_ok("Access-Control-Allow-Headers: x-token\r\n");
+    let (inner, inner_seen) = serve_cors(preflight_ok(""), OK);
+    let redirect =
+        redirect_to(&format!("http://{inner}/next")).replace("302 Found", "307 Temporary Redirect");
+    let (outer, _outer_seen) = serve_cors(grant.clone(), redirect.clone());
+    let state = state_allowing(&[outer, inner]);
+    assert!(fetch(
+        &state,
+        &format!("http://{outer}/"),
+        "GET",
+        &[("X-Token", "1")]
+    )
+    .is_err());
+    assert_eq!(methods(&inner_seen), ["OPTIONS"]);
+
+    let (inner, inner_seen) = serve_cors(grant.clone(), OK);
+    let redirect = redirect.replace("302", "307");
+    let redirect = redirect_to(&format!("http://{inner}/next")).replace(
+        "302 Found",
+        redirect
+            .split("\r\n")
+            .next()
+            .unwrap()
+            .trim_start_matches("HTTP/1.1 "),
+    );
+    let (outer, _outer_seen) = serve_cors(grant, redirect);
+    let state = state_allowing(&[outer, inner]);
+    fetch(
+        &state,
+        &format!("http://{outer}/"),
+        "GET",
+        &[("X-Token", "1")],
+    )
+    .expect("followed");
+    assert_eq!(methods(&inner_seen), ["OPTIONS", "GET"]);
+}
+
+#[test]
+fn a_redirect_that_turns_post_into_get_drops_the_body_headers() {
+    let (inner, inner_seen) = serve(OK);
+    let (outer, _outer_seen) = serve(redirect_to(&format!("http://{inner}/next")));
+    let state = state_allowing(&[outer, inner]);
+    fetch(
+        &state,
+        &format!("http://{outer}/"),
+        "POST",
+        &[("Content-Type", "text/plain")],
+    )
+    .expect("followed");
+    let got = requests(&inner_seen);
+    assert!(got[0].starts_with("GET /next"), "{got:?}");
+    assert!(
+        !got[0].to_ascii_lowercase().contains("content-type"),
+        "{got:?}"
     );
 }

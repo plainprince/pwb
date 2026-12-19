@@ -75,6 +75,7 @@ The page script (and devtools) get these globals, backed by Rust:
 - `alert` / `confirm` / `prompt` — native dialogs on macOS (NSAlert), Linux (zenity/kdialog/yad via `tinyfiledialogs`), and Windows (task dialogs), with console fallbacks when no GUI backend is available (`PWB_HEADLESS` forces the fallback). Right-click menus are native on macOS and Windows, and painted in-window on Linux.
 - `crypto.getRandomValues()` / `crypto.randomUUID()` and `btoa` / `atob` (Latin-1 binary strings).
 - `performance.now()` — monotonic milliseconds.
+- Page scripts cannot read, change, focus or cover the browser's chrome (tab strip, address bar, error banner), and cannot reach the devtools panel. Attributes that would hide or move the window's root box are ignored. The devtools console shares the page's JavaScript globals, so a page that overrides built-ins can act on the devtools panel (not the chrome) while you use it.
 - DOM building: `document.createElement(tag)`, `el.appendChild` / `removeChild` / `remove`, `el.setAttribute` / `getAttribute` / `removeAttribute`, plus `document.body`.
 - `WebSocket(url)` — full-duplex over a background thread; `onopen` / `onmessage` / `onclose` / `onerror`, `send()`, `close()`, `readyState`. Only `ws:`/`wss:` URLs without credentials; redirects are not followed.
 
@@ -85,10 +86,12 @@ The page script (and devtools) get these globals, backed by Rust:
 - Public addresses only. Loopback, private (`10/8`, `172.16/12`, `192.168/16`), carrier-grade NAT (`100.64/10`), link-local, unspecified, multicast and reserved IPv4 ranges are blocked. On IPv6 only global unicast (`2000::/3`) is allowed, without 6to4, Teredo and documentation ranges, so `::1`, unique-local, link-local, IPv4-mapped and NAT64 addresses are blocked too.
 - The check runs on the addresses a name resolves to, the connection goes to exactly those addresses, and each redirect hop of a `fetch` is checked again. There is no setting that turns it off, so pages cannot talk to servers on your machine or LAN; to develop against a local API, there is currently no option.
 - Every request carries `Origin: null`.
+- A request a plain form could not make (a method other than `GET`/`HEAD`/`POST`, or a header outside the safelisted `Accept`, `Accept-Language`, `Content-Language` and form or plain-text `Content-Type`) is first asked about with an `OPTIONS` preflight, again at each redirect target. The answer needs a success status, `Access-Control-Allow-Origin: *`, and the method and headers in `Access-Control-Allow-Methods`/`-Headers` (`*` counts, except for `Authorization`). At most 5 redirects are followed.
+- This machine's own addresses are blocked even when public, as are IPv6 addresses in the same /64 as the address it would reach them from.
 - `fetch` methods: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Cookie`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Proxy-*` and `Sec-*` headers set by a page are dropped. A malformed header name or value rejects the request.
 - Scripts get the same `NetworkError: request failed` for a blocked address, an unknown name and a failed connection; the reason is printed to the browser's stderr.
 
-Limits: a LAN device or router reachable through a public address (a global IPv6 address on the LAN, or your own public IP) is not detected. On IPv6-only networks that use NAT64, IPv4-only sites cannot be reached from pages. System HTTP proxy settings are not used.
+Limits: a LAN device or router with a public IPv4 address or a global IPv6 address outside your own /64 is not detected, and neither is your router's public IP when it is not this machine's own. On IPv6-only networks that use NAT64, IPv4-only sites cannot be reached from pages. System HTTP proxy settings are not used.
 
 ## Usage
 

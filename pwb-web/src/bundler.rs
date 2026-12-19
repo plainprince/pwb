@@ -470,13 +470,44 @@ impl SiteProvider<'_> {
             .ok()
             .and_then(|relative| relative.to_str())
             .and_then(|relative| crate::parse::within(self.root, relative))
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "@import outside the site directory",
-                )
-            })
+            .ok_or_else(outside_site)
     }
+
+    /// The file `specifier` names from `originating_file`, if it stays inside
+    /// the site. Absolute specifiers, drives and schemes are refused.
+    fn climb(&self, specifier: &str, originating_file: &Path) -> Option<std::path::PathBuf> {
+        if specifier.starts_with(['/', '\\']) || specifier.contains([':', '\0']) {
+            return None;
+        }
+        let from = originating_file.strip_prefix(self.root).ok()?.parent()?;
+        let mut parts: Vec<&str> = from
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<_>>()?;
+        parts.retain(|part| *part != ".");
+        for part in specifier.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                part if crate::parse::is_relative_inside(part) => parts.push(part),
+                _ => return None,
+            }
+        }
+        Some(
+            parts
+                .iter()
+                .fold(self.root.to_path_buf(), |path, part| path.join(part)),
+        )
+    }
+}
+
+fn outside_site() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "@import outside the site directory",
+    )
 }
 
 impl lightningcss::bundler::SourceProvider for SiteProvider<'_> {
@@ -492,14 +523,10 @@ impl lightningcss::bundler::SourceProvider for SiteProvider<'_> {
         specifier: &str,
         originating_file: &Path,
     ) -> Result<lightningcss::bundler::ResolveResult, Self::Error> {
-        // Checked before joining: an absolute specifier replaces the base.
-        if !crate::parse::is_relative_inside(specifier) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "@import outside the site directory",
-            ));
-        }
-        self.files.resolve(specifier, originating_file)
+        // `..` is resolved here, so containment is checked on the result.
+        self.climb(specifier, originating_file)
+            .map(Into::into)
+            .ok_or_else(outside_site)
     }
 }
 
@@ -784,5 +811,24 @@ const meta = import.meta;
         assert!(bundled.contains("{") && bundled.contains("}"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_css_import_may_climb_but_not_leave_the_site() {
+        let base = std::env::temp_dir().join(format!("pwb-css-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let site = base.join("site");
+        std::fs::create_dir_all(site.join("css")).unwrap();
+        std::fs::write(base.join("outside.css"), ".outside { color: red; }\n").unwrap();
+        std::fs::write(site.join("base.css"), ".inside { color: red; }\n").unwrap();
+        std::fs::write(site.join("css/main.css"), "@import \"../base.css\";\n").unwrap();
+        let bundled = bundle_css_files(&site, &["css/main.css".to_string()]);
+        assert!(bundled.contains(".inside"), "{bundled}");
+        for escape in ["../../outside.css", "../css/../../outside.css"] {
+            std::fs::write(site.join("css/bad.css"), format!("@import \"{escape}\";\n")).unwrap();
+            let bundled = bundle_css_files(&site, &["css/bad.css".to_string()]);
+            assert!(!bundled.contains(".outside"), "{escape}: {bundled}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

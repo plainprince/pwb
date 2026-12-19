@@ -1,6 +1,6 @@
 //! Web API bindings: fetch, timers, storage, dialogs, crypto, DOM building, WebSocket.
 
-use crate::dom::DomNode;
+use crate::dom::{is_reserved_attribute, DomNode};
 use crate::webapi;
 use pwb_core::spec::Tag;
 use rquickjs::prelude::List;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::super::core::DomHandle;
 use super::super::dom_utils::{
-    find_node_by_id, find_node_by_id_mut, max_node_id, remove_node_from_tree,
+    find_node_by_id, find_node_by_id_mut, id_limit, max_node_id, push_child, remove_node_from_tree,
 };
 
 pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Object<'js>) {
@@ -213,7 +213,7 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                     };
                     let mut dom = dom_ac.dom.borrow_mut();
                     if let Some(parent) = find_node_by_id_mut(&mut dom.root, &parent_id) {
-                        parent.children.push(node);
+                        push_child(parent, node);
                         true
                     } else {
                         webapi::put_detached(&dom_ac.web, node);
@@ -236,10 +236,11 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                     let Some(parent) = find_node_by_id_mut(&mut dom.root, &parent_id) else {
                         return false;
                     };
+                    let child: usize = child_id.parse().unwrap_or(0);
                     if let Some(pos) = parent
                         .children
                         .iter()
-                        .position(|c| c.id == child_id.parse().unwrap_or(0))
+                        .position(|c| c.id == child && child < id_limit())
                     {
                         let node = parent.children.remove(pos);
                         drop(dom);
@@ -282,7 +283,11 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                 move |node_id: String, name: String, value: String| -> bool {
                     {
                         let mut dom = dom_sa.dom.borrow_mut();
+                        let root_id = dom.root.id;
                         if let Some(node) = find_node_by_id_mut(&mut dom.root, &node_id) {
+                            if is_reserved_attribute(&name, node.id == root_id) {
+                                return false;
+                            }
                             node.attributes.insert(name, value);
                             return true;
                         }
@@ -293,6 +298,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                         .borrow_mut()
                         .get_mut(&node_id.parse().unwrap_or(0))
                     {
+                        if is_reserved_attribute(&name, false) {
+                            return false;
+                        }
                         node.attributes.insert(name, value);
                         return true;
                     }

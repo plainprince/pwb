@@ -5,8 +5,9 @@ use rquickjs::{CatchResultExt, Function, Object};
 
 use super::core::{get_or_create_context, DomHandle, JsError};
 use super::devtools::append_console_line;
+use super::dom_utils::is_devtools_id;
 use super::errors::{drain_microtasks, report_error};
-use super::script::execute_script_named;
+use super::script::{execute_devtools_script, execute_script_named};
 
 /// Fire due `setTimeout`/`setInterval` callbacks (called from the event loop's
 /// `about_to_wait`). Returns whether any callback ran — the caller requests a
@@ -185,7 +186,12 @@ pub fn execute_event_handler_typed(
         Some(evt) => format!("event-{evt}-{node_id}.pjs"),
         None => format!("event-click-{node_id}.pjs"),
     };
-    execute_script_named(dom_handle, &script, &label)
+    // Only devtools code can have registered a handler on a devtools element.
+    if is_devtools_id(node_id) {
+        execute_devtools_script(dom_handle, &script, &label)
+    } else {
+        execute_script_named(dom_handle, &script, &label)
+    }
 }
 
 /// Log a message to the devtools console panel (and stdout). Used by the pipeline

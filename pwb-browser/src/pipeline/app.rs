@@ -7,10 +7,10 @@ use super::dom::{
 };
 use super::resize::{resize_bounds, resize_new_dimensions, ResizeDrag};
 use crate::context_menu::{self, Action, Entry, MenuContext};
-use crate::dom::Dom;
+use crate::dom::{Dom, CHROME_ID_BASE, DEVTOOLS_ID_BASE};
 use crate::js_runtime::{
-    execute_event_handler, execute_event_handler_typed, execute_script, log_console,
-    reset_js_context, DomHandle,
+    execute_devtools_script, execute_event_handler, execute_event_handler_typed, execute_script,
+    log_console, reset_js_context, DomHandle,
 };
 use crate::layout::{
     build_layout_tree, caret_index_at_x, find_box_by_id, hit_test_resize_handle,
@@ -308,13 +308,7 @@ impl BrowserApp {
     /// borrowing its id.
     fn is_chrome_address(&self, node_id: usize) -> bool {
         let dom = self.dom_handle_render.dom.borrow();
-        dom.root
-            .children
-            .iter()
-            .rev()
-            .find(|child| child.attributes.get("id").map(String::as_str) == Some("__pwb_chrome"))
-            .and_then(shell::address_node_id)
-            == Some(node_id)
+        shell::address_node_id(&dom.root) == Some(node_id)
     }
 
     /// Enter in the address bar. Only text the user edited carries the user's
@@ -722,21 +716,10 @@ impl BrowserApp {
         let (width, height) = self.logical_window_size();
         // Preserve text typed into the address bar: a chrome rebuild (hover,
         // peer count, theme reload) must not wipe an in-progress URL.
-        let editing_address = {
-            let focused = *self.dom_handle_render.focused_input.borrow();
-            focused.and_then(|(node_id, caret)| {
-                let dom = self.dom_handle_render.dom.borrow();
-                let node = crate::dom::find_node_by_id_ref(&dom.root, &node_id.to_string())?;
-                let is_address =
-                    node.attributes.get("id").map(String::as_str) == Some("__pwb_address");
-                is_address.then(|| {
-                    (
-                        node.attributes.get("value").cloned().unwrap_or_default(),
-                        caret,
-                    )
-                })
-            })
-        };
+        let focused = *self.dom_handle_render.focused_input.borrow();
+        let editing_address = focused
+            .filter(|(node_id, _)| self.is_chrome_address(*node_id))
+            .map(|(node_id, caret)| (self.input_value(node_id), caret));
         if let Ok(mut dom) = self.dom_handle_render.dom.try_borrow_mut() {
             shell::install_chrome(&mut dom, &self.shell, &self.theme, width, height);
             if let Some((value, caret)) = editing_address {
@@ -922,7 +905,15 @@ impl BrowserApp {
         }
         // Downloading copies a local file into the downloads folder. That is a
         // user gesture, not something a page script may start on its own.
-        if scripted && crate::downloads::is_download_target(url) {
+        // Checked on the path that would be opened, not the spelling: `..\x`,
+        // `/x` and `plain://./x` all become `file.pwb/…`.
+        let admitted = {
+            let registry = self.registry.lock().unwrap();
+            local_path::admit(url, self.page_origin, |name| {
+                registry.resolve(name).is_some()
+            })
+        };
+        if scripted && admitted.is_some_and(|url| crate::downloads::is_download_target(&url)) {
             self.show_error_page(
                 "download needs a click",
                 "A page script cannot start a download. Click the link (or open the file from the address bar) yourself.",
@@ -2144,14 +2135,7 @@ impl ApplicationHandler for BrowserApp {
                             // form: Enter navigates instead of dispatching a
                             // page "enter" handler.
                             self.input_selection = None;
-                            let is_address = {
-                                let dom = self.dom_handle_render.dom.borrow();
-                                crate::dom::find_node_by_id_ref(&dom.root, &node_id.to_string())
-                                    .and_then(|node| node.attributes.get("id").cloned())
-                                    .map(|id| id == "__pwb_address")
-                                    .unwrap_or(false)
-                            };
-                            if is_address {
+                            if self.is_chrome_address(node_id) {
                                 *self.dom_handle_render.focused_input.borrow_mut() = None;
                                 self.submit_address(node_id);
                                 window.request_redraw();
@@ -2465,8 +2449,7 @@ impl ApplicationHandler for BrowserApp {
                             // a single click expands to the full one with the
                             // caret at the end (select-all-like), so the caret
                             // index never points into the wrong string.
-                            let is_address =
-                                input_box.element_id.as_deref() == Some("__pwb_address");
+                            let is_address = self.is_chrome_address(input_box.node_id);
                             let (anchor, caret, selected) = match count {
                                 2 => {
                                     let (start, end) = word_range_at(value, click_caret);
@@ -2629,9 +2612,10 @@ impl ApplicationHandler for BrowserApp {
                                 let row_target = tree_row_target_node(&dom.root, node_id);
                                 drop(dom);
                                 if let Some(target) = row_target {
-                                    let _ = execute_script(
+                                    let _ = execute_devtools_script(
                                         &self.dom_handle_render,
                                         &format!("__pwb_selectElement({});", target),
+                                        "browser.js",
                                     );
                                     // Rebuild the devtools tree to reflect the new selection
                                     let size = window.inner_size();
@@ -2666,7 +2650,7 @@ impl ApplicationHandler for BrowserApp {
                                         .map(|root| node_in_subtree(root, pick_id))
                                         .unwrap_or(false)
                                 };
-                                if !over_devtools {
+                                if !over_devtools && pick_id < CHROME_ID_BASE {
                                     let (tag_name, el_label) = {
                                         let dom = self.dom_handle_render.dom.borrow();
                                         crate::dom::find_node_by_id_ref(
@@ -2692,9 +2676,10 @@ impl ApplicationHandler for BrowserApp {
                                     self.dom_handle_render
                                         .inspect_mode
                                         .store(false, Ordering::Relaxed);
-                                    let _ = execute_script(
+                                    let _ = execute_devtools_script(
                                         &self.dom_handle_render,
                                         &format!("__pwb_selectElement({});", pick_id),
+                                        "browser.js",
                                     );
                                 }
                             } else {
@@ -2731,6 +2716,10 @@ impl ApplicationHandler for BrowserApp {
                                         .collect()
                                 };
                                 for (target, target_el) in chain {
+                                    // Page handlers never run for the chrome.
+                                    if target >= CHROME_ID_BASE {
+                                        continue;
+                                    }
                                     let handlers = self
                                         .dom_handle_render
                                         .event_registry
@@ -2757,6 +2746,11 @@ impl ApplicationHandler for BrowserApp {
                                             .dom_handle_render
                                             .event_registry
                                             .get_click_handlers(&target.to_string());
+                                    }
+                                    // Legacy handlers are keyed by strings a
+                                    // page chooses; keep them off the panel.
+                                    if target >= DEVTOOLS_ID_BASE {
+                                        continue;
                                     }
                                     if !legacy_handlers.is_empty() {
                                         println!("[EventHandler] Dispatching click event for element '#{}' (legacy API)...", target_el);
@@ -2817,16 +2811,8 @@ impl ApplicationHandler for BrowserApp {
                     .suppress_context_menu
                     .store(false, Ordering::Relaxed);
                 let target =
-                    hit_test_layout_box_scrolled(&layout_root, mx, my, &self.element_scrolls).map(
-                        |hit| {
-                            (
-                                hit.node_id,
-                                hit.tag,
-                                hit.element_id.clone(),
-                                hit.value.clone(),
-                            )
-                        },
-                    );
+                    hit_test_layout_box_scrolled(&layout_root, mx, my, &self.element_scrolls)
+                        .map(|hit| (hit.node_id, hit.tag, hit.value.clone()));
                 // Link actions need the resolved URL, not just the flag.
                 self.menu_link = target.as_ref().and_then(|(node_id, tag, ..)| {
                     if *tag == Tag::Input {
@@ -2835,7 +2821,11 @@ impl ApplicationHandler for BrowserApp {
                     let dom = self.dom_handle_render.dom.borrow();
                     super::dom::link_href(&dom.root, *node_id)
                 });
-                if let Some((node_id, ..)) = target {
+                if let Some(node_id) = target
+                    .as_ref()
+                    .map(|target| target.0)
+                    .filter(|id| *id < CHROME_ID_BASE)
+                {
                     let handlers = self
                         .dom_handle_render
                         .event_registry
@@ -2871,13 +2861,13 @@ impl ApplicationHandler for BrowserApp {
                     self.input_drag = None;
                     // Right-clicking an input focuses it (Chrome does), so
                     // Paste and Select All target the field under the pointer.
-                    if let Some((node_id, tag, element_id, value)) = target {
+                    if let Some((node_id, tag, value)) = target {
                         if tag == Tag::Input {
                             let already = (*self.dom_handle_render.focused_input.borrow())
                                 .map(|(focused, _)| focused == node_id)
                                 .unwrap_or(false);
                             if !already {
-                                let is_address = element_id.as_deref() == Some("__pwb_address");
+                                let is_address = self.is_chrome_address(node_id);
                                 let len = value.as_deref().unwrap_or("").chars().count();
                                 let caret = match find_box_by_id(&layout_root, node_id) {
                                     Some(input_box) if !is_address => input_caret_at_box(

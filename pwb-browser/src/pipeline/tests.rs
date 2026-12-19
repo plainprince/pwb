@@ -1207,3 +1207,219 @@ fn users_and_builtin_pages_still_retheme_and_claim() {
     h.app.go(&claim);
     assert_eq!(h.app.shell.current_url(), claim);
 }
+
+fn chrome_snapshot(h: &Harness) -> String {
+    fn walk(node: &DomNode, out: &mut String) {
+        let mut attributes: Vec<_> = node.attributes.iter().collect();
+        attributes.sort();
+        out.push_str(&format!("{:?}{:?}{:?};", node.tag, attributes, node.text));
+        node.children.iter().for_each(|child| walk(child, out));
+    }
+    let dom = h.app.dom_handle_render.dom.borrow();
+    let mut out = String::new();
+    for child in &dom.root.children {
+        if child.attributes.get("id").map(String::as_str) == Some("__pwb_chrome")
+            || child.attributes.contains_key("data-devtools")
+        {
+            walk(child, &mut out);
+        }
+    }
+    out
+}
+
+fn chrome_address(h: &Harness) -> usize {
+    let dom = h.app.dom_handle_render.dom.borrow();
+    let chrome = dom
+        .root
+        .children
+        .iter()
+        .find(|c| c.attributes.get("id").map(String::as_str) == Some("__pwb_chrome"))
+        .expect("chrome");
+    crate::shell::address_node_id(chrome).expect("address")
+}
+
+fn run_page(h: &Harness, script: &str) {
+    crate::js_runtime::execute_script(&h.app.dom_handle_render, script).unwrap();
+}
+
+#[test]
+fn page_bindings_cannot_reach_the_chrome_or_devtools() {
+    let mut h = harness();
+    open_network_page(&mut h, "");
+    let address = chrome_address(&h);
+    let devtools = h.app.devtools_root_id.unwrap();
+    let before = chrome_snapshot(&h);
+    run_page(
+        &h,
+        &format!(
+            r##"
+            var targets = ['#__pwb_address', '#__pwb_chrome', '.pwb-address', '{address}', '#{address}',
+                '#console-input', '#close-devtools', '[data-devtools]', '{devtools}', 'input'];
+            targets.forEach(function(t) {{
+                __pwb_setValue(t, 'owned');
+                __pwb_setText(t, 'owned');
+                __pwb_setStyle(t, 'display', 'none');
+                __pwb_setAttribute(t, 'title', 'owned');
+                __pwb_removeAttribute(t, 'id');
+                __pwb_appendChild(t, String(__pwb_createElement('text')));
+                __pwb_appendTreeRow(t, 'r', '', 'x', '', 'owned');
+                __pwb_removeFromParent(t);
+                __pwb_removeChild(String(__pwb_documentRoot()), t);
+                if (__pwb_focusInput(t)) throw new Error('focused ' + t);
+                if (__pwb_getValue(t) || __pwb_getText(t) || __pwb_getStyle(t, 'class')
+                    || __pwb_getAttribute(t, 'class') || __pwb_querySelector(t))
+                    throw new Error('read ' + t);
+            }});
+            if (__pwb_getDomTree().indexOf('__pwb_') !== -1) throw new Error('tree shows chrome');
+            __pwb_loadStyle('view {{ display: none; }} input {{ color: red; }} text {{ display: none; }}');
+            __pwb_closeDevtools();
+            __pwb_selectElement({address});
+            __pwb_refreshDevtools();
+            __pwb_startElementSelection();
+        "##
+        ),
+    );
+    assert_eq!(chrome_snapshot(&h), before);
+    assert!(h.app.dom_handle_render.focused_input.borrow().is_none());
+    assert!(!h
+        .app
+        .dom_handle_render
+        .inspect_mode
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert_ne!(
+        h.app
+            .dom_handle_render
+            .dom
+            .borrow()
+            .root
+            .attributes
+            .get("display")
+            .map(String::as_str),
+        Some("none")
+    );
+}
+
+#[test]
+fn page_scripts_cannot_move_focus_off_the_address_bar() {
+    let mut h = harness();
+    open_network_page(&mut h, "");
+    let address = chrome_address(&h);
+    *h.app.dom_handle_render.focused_input.borrow_mut() = Some((address, 0));
+    run_page(
+        &h,
+        "var e = document.createElement('input'); document.body.appendChild(e);
+         e.focus(); e.blur();",
+    );
+    assert_eq!(
+        *h.app.dom_handle_render.focused_input.borrow(),
+        Some((address, 0))
+    );
+}
+
+#[test]
+fn page_content_never_stacks_above_or_impersonates_the_chrome() {
+    let mut h = harness();
+    open_network_page(&mut h, "");
+    let address = chrome_address(&h);
+    run_page(
+        &h,
+        "var v = document.createElement('view'); v.setAttribute('id', '__pwb_chrome');
+         v.setAttribute('data-devtools', 'root');
+         var i = document.createElement('input'); i.setAttribute('id', '__pwb_address');
+         i.setAttribute('value', 'file.pwb/evil'); document.body.appendChild(v); v.appendChild(i);",
+    );
+    {
+        let dom = h.app.dom_handle_render.dom.borrow();
+        let at = |wanted: &dyn Fn(&DomNode) -> bool| dom.root.children.iter().position(wanted);
+        let page = at(&|c| {
+            c.children
+                .iter()
+                .any(|i| i.attributes.contains_key("value"))
+        })
+        .expect("page view");
+        let real = at(&|c| super::dom::node_in_subtree(c, address)).expect("chrome");
+        assert!(page < real, "page content must paint below the chrome");
+        assert!(!dom.root.children[page]
+            .attributes
+            .contains_key("data-devtools"));
+        assert_eq!(crate::shell::address_node_id(&dom.root), Some(address));
+    }
+}
+
+#[test]
+fn devtools_still_reach_their_own_panel() {
+    let mut h = harness();
+    open_network_page(&mut h, "");
+    let devtools = h.app.devtools_root_id.unwrap();
+    {
+        let mut dom = h.app.dom_handle_render.dom.borrow_mut();
+        super::dom::find_node_by_id(&mut dom.root, &devtools.to_string())
+            .unwrap()
+            .attributes
+            .remove("display");
+    }
+    let button = {
+        let dom = h.app.dom_handle_render.dom.borrow();
+        let root = crate::dom::find_node_by_id_ref(&dom.root, &devtools.to_string()).unwrap();
+        crate::dom::find_node_by_id_ref(root, "close-devtools")
+            .unwrap()
+            .id
+    };
+    for handler in h
+        .app
+        .dom_handle_render
+        .event_registry
+        .get_handlers(button, "click")
+    {
+        crate::js_runtime::execute_event_handler(&h.app.dom_handle_render, button, &handler)
+            .unwrap();
+    }
+    let dom = h.app.dom_handle_render.dom.borrow();
+    let root = crate::dom::find_node_by_id_ref(&dom.root, &devtools.to_string()).unwrap();
+    assert_eq!(
+        root.attributes.get("display").map(String::as_str),
+        Some("none"),
+        "the close button works"
+    );
+}
+
+#[test]
+fn scripts_cannot_download_through_path_spellings() {
+    let mut h = harness();
+    let (dir, page, _) = local_fixture("download");
+    let file = dir.join("x.bin");
+    std::fs::write(&file, b"x").unwrap();
+    for url in [
+        r"..\x.bin",
+        r".\x.bin",
+        "/x.bin",
+        "plain://./x.bin",
+        "plain://../x.bin",
+        " ./x.bin",
+    ] {
+        h.app.go(&page);
+        h.app.handle_pending_navigation(url, true);
+        assert_eq!(title(&h), "download needs a click", "{url}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_page_id_cannot_shadow_the_address_bar() {
+    let mut h = harness();
+    open_network_page(&mut h, "");
+    let address = chrome_address(&h);
+    run_page(
+        &h,
+        &format!(
+            "var i = document.createElement('input'); i.setAttribute('id', '{address}');
+             i.setAttribute('value', 'file.pwb/evil'); document.body.appendChild(i);"
+        ),
+    );
+    let dom = h.app.dom_handle_render.dom.borrow();
+    let found = crate::dom::find_node_by_id_ref(&dom.root, &address.to_string()).unwrap();
+    assert_eq!(found.id, address);
+    let mut root = dom.root.clone();
+    let found = super::dom::find_node_by_id(&mut root, &address.to_string()).unwrap();
+    assert_eq!(found.id, address);
+}

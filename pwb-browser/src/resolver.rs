@@ -291,8 +291,8 @@ pub fn resolve_address_with_context(
     }
 
     // 3. Explicit File System Access (e.g. `file.pwb/path/to/file.pwb`)
-    if clean.starts_with("file.pwb/") {
-        let path = clean.trim_start_matches("file.pwb/");
+    // Stripped once, as the path check did: the rest is the path it approved.
+    if let Some(path) = clean.strip_prefix("file.pwb/") {
         let bytes = fs::read(path)?;
         return Ok(bytes);
     }
@@ -618,5 +618,29 @@ mod tests {
             matches!(err, ResolverError::Io(_)),
             "expected Io error, got {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_prefix_is_stripped_exactly_once() {
+        // What the path check saw (`file.pwb/<abs>`, a relative path) is what
+        // gets read, never `<abs>` itself.
+        let file = std::env::temp_dir().join(format!("pwb-once-{}.pwb", std::process::id()));
+        std::fs::write(&file, b"secret").unwrap();
+        let url = format!("file.pwb/file.pwb/{}", file.display());
+        let result = resolve_url_or_file(
+            &url,
+            &SearchEngine::new(),
+            &ArtifactHost::new(),
+            &DomainRegistry::new(),
+            &IdentityManager::new(),
+            0,
+        );
+        let _ = std::fs::remove_file(&file);
+        assert!(result.is_err(), "read {:?}", result.map(|b| b.len()));
     }
 }

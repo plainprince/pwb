@@ -4,7 +4,7 @@ use crate::dom::DomNode;
 use pwb_core::spec::Tag;
 use std::collections::HashMap;
 
-use super::super::core::DomHandle;
+use super::super::core::{DevtoolsScope, DomHandle};
 use super::super::dom_utils::{find_node_by_selector_mut, max_node_id};
 
 /// Append one message line at `level`.
@@ -24,6 +24,8 @@ pub(crate) fn append_console_lines(dom_handle: &DomHandle, lines: &[(String, &st
     if lines.is_empty() {
         return;
     }
+    // Page output is shown in the panel the page itself cannot reach.
+    let _scope = DevtoolsScope::enter();
     let mut dom = match dom_handle.dom.try_borrow_mut() {
         Ok(dom) => dom,
         Err(_) => return,

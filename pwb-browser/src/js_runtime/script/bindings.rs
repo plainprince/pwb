@@ -1,19 +1,40 @@
 //! Native `document`/`pwb` bindings: console, DOM primitives, devtools, components.
 
 use crate::bundler;
+use crate::dom::{is_reserved_attribute, strip_reserved_attributes, DEVTOOLS_ID_BASE};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Function, Object, Value};
 use std::sync::atomic::Ordering;
 
-use super::super::core::DomHandle;
+use super::super::core::{in_devtools_scope, DomHandle};
 use super::super::devtools::{
     append_console_line, collect_dom_tree_lines, highlight_selected_node, make_tree_row,
     rebuild_tree_rows, render_styles_panel,
 };
 use super::super::dom_utils::{
     find_node_by_id, find_node_by_id_mut, find_node_by_selector, find_node_by_selector_mut,
-    max_node_id, parse_props_json, reassign_ids, substitute_params_dom,
+    id_limit, is_devtools_id, max_node_id, parse_props_json, push_child, reassign_ids,
+    substitute_params_dom,
 };
+
+/// Whether the devtools bindings may act: from devtools code, or when there is
+/// no panel to protect.
+fn may_drive_devtools(dom_handle: &DomHandle) -> bool {
+    in_devtools_scope()
+        || !dom_handle
+            .dom
+            .borrow()
+            .root
+            .children
+            .iter()
+            .any(|c| is_devtools_id(c.id))
+}
+
+/// Whether focus is on something the running code may not reach.
+fn focus_is_protected(dom_handle: &DomHandle) -> bool {
+    let focused = *dom_handle.focused_input.borrow();
+    focused.is_some_and(|(id, _)| id >= id_limit())
+}
 
 pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Object<'js>) {
     // 1. console.log/info/warn/error bindings: printed to stdout and mirrored into
@@ -158,6 +179,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                     .map(|v| v.chars().count())
                     .unwrap_or(0);
                 drop(dom);
+                if focus_is_protected(&foc) {
+                    return false;
+                }
                 *foc.focused_input.borrow_mut() = Some((node_id, caret));
                 true
             })
@@ -170,6 +194,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_blurInput",
             Function::new(ctx.clone(), move || -> bool {
+                if focus_is_protected(&blr) {
+                    return false;
+                }
                 *blr.focused_input.borrow_mut() = None;
                 true
             })
@@ -197,7 +224,11 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         ctx.clone(),
         move |id_or_tag: String, prop: String, val: String| -> bool {
             let mut dom = dom_c6.dom.borrow_mut();
+            let root_id = dom.root.id;
             if let Some(node) = find_node_by_selector_mut(&mut dom.root, &id_or_tag) {
+                if is_reserved_attribute(&prop, node.id == root_id) {
+                    return false;
+                }
                 node.attributes.insert(prop, val);
                 true
             } else {
@@ -215,8 +246,18 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
     let reg_event_fn = Function::new(
         ctx.clone(),
         move |id: String, event_type: String, js_code: String| {
+            // Only for elements the caller can reach: a handler on a browser
+            // element would run with that element's access.
             let node_id: Option<usize> = id.parse().ok();
             if let Some(nid) = node_id {
+                let reachable = dom_c7.web.detached.borrow().contains_key(&nid)
+                    || dom_c7
+                        .dom
+                        .try_borrow()
+                        .is_ok_and(|dom| find_node_by_id(&dom.root, &id).is_some());
+                if !reachable {
+                    return;
+                }
                 dom_c7
                     .event_registry
                     .add_handler(nid, &event_type, js_code.clone());
@@ -335,6 +376,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_closeDevtools",
             Function::new(ctx.clone(), move || -> String {
+                if !may_drive_devtools(&dom_c8) {
+                    return String::new();
+                }
                 let mut dom = dom_c8.dom.borrow_mut();
                 if let Some(node) = find_node_by_selector_mut(&mut dom.root, "[data-devtools]") {
                     node.attributes
@@ -351,6 +395,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_startElementSelection",
             Function::new(ctx.clone(), move || -> String {
+                if !may_drive_devtools(&insp_on) {
+                    return String::new();
+                }
                 insp_on.inspect_mode.store(true, Ordering::Relaxed);
                 "Element selection started".to_string()
             })
@@ -363,6 +410,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_stopElementSelection",
             Function::new(ctx.clone(), move || -> String {
+                if !may_drive_devtools(&insp_off) {
+                    return String::new();
+                }
                 insp_off.inspect_mode.store(false, Ordering::Relaxed);
                 "Element selection stopped".to_string()
             })
@@ -405,7 +455,7 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
             if let Some(parent) = find_node_by_selector_mut(&mut dom.root, &parent_selector) {
                 let mut next_id = next_base;
                 let row = make_tree_row(&row_id, &mut next_id, &indent, &tag, &id, &text);
-                parent.children.push(row);
+                push_child(parent, row);
                 true
             } else {
                 false
@@ -425,6 +475,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_selectElement",
             Function::new(ctx.clone(), move |node_id: i64| -> String {
+                if !may_drive_devtools(&sel) {
+                    return String::new();
+                }
                 let parsed = node_id.max(0) as usize;
                 *sel.selected_node_id.borrow_mut() = Some(parsed);
                 let mut dom = sel.dom.borrow_mut();
@@ -458,6 +511,9 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
         .set(
             "__pwb_refreshDevtools",
             Function::new(ctx.clone(), move |vw: Opt<f64>, vh: Opt<f64>| -> bool {
+                if !may_drive_devtools(&refr) {
+                    return false;
+                }
                 let mut dom = refr.dom.borrow_mut();
                 if let Some(root) = find_node_by_selector(&dom.root, "[data-devtools]") {
                     if root
@@ -553,7 +609,7 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
                     };
                     if let Some(parent) = find_node_by_id_mut(&mut dom.root, &parent_id.to_string())
                     {
-                        parent.children.push(instance);
+                        push_child(parent, instance);
                         base.to_string()
                     } else {
                         String::new()
@@ -572,7 +628,15 @@ pub(super) fn install<'js>(dom_handle: &DomHandle, ctx: &Ctx<'js>, global: &Obje
             "__pwb_loadStyle",
             Function::new(ctx.clone(), move |css_text: String| -> bool {
                 let mut dom = dom_ls.dom.borrow_mut();
-                bundler::apply_pss_to_dom(&mut dom.root, &css_text)
+                // The browser's subtrees sit out while the page is restyled.
+                let (browser, page): (Vec<_>, Vec<_>) = std::mem::take(&mut dom.root.children)
+                    .into_iter()
+                    .partition(|c| c.id >= DEVTOOLS_ID_BASE);
+                dom.root.children = page;
+                let applied = bundler::apply_pss_to_dom(&mut dom.root, &css_text);
+                strip_reserved_attributes(&mut dom.root, true);
+                dom.root.children.extend(browser);
+                applied
             })
             .unwrap(),
         )

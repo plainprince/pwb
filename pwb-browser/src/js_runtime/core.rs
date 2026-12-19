@@ -203,6 +203,32 @@ impl Drop for ExecutionDeadline {
     }
 }
 
+thread_local! {
+    static DEVTOOLS_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the running code may reach the devtools panel. Off by default, so
+/// page scripts, handlers and timers cannot. Nothing may reach the chrome.
+pub(crate) fn in_devtools_scope() -> bool {
+    DEVTOOLS_SCOPE.with(Cell::get)
+}
+
+/// Grants devtools access while alive. Only the browser takes one, for its own
+/// devtools script, handlers and output.
+pub(crate) struct DevtoolsScope(bool);
+
+impl DevtoolsScope {
+    pub(crate) fn enter() -> Self {
+        Self(DEVTOOLS_SCOPE.with(|scope| scope.replace(true)))
+    }
+}
+
+impl Drop for DevtoolsScope {
+    fn drop(&mut self) {
+        DEVTOOLS_SCOPE.with(|scope| scope.set(self.0));
+    }
+}
+
 /// Drop the shared page engine. The next `execute_script` creates a new
 /// `Runtime`/`Context`, so globals, prototypes, and registered JS callbacks
 /// from the previous page cannot leak into the next one.
