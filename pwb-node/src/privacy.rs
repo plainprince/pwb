@@ -224,9 +224,9 @@ pub fn select_path(
 /// Six is never automatic (reserved for a manual high-privacy request).
 ///
 /// Yes, dynamic hops make sense — but only upward from 3 and only when
-/// measured health allows it. Randomizing length per request would also help
-/// traffic analysis, but the cell layer already pads length with dummies
-/// (`randomize_path`); this picks the *active* length, not padding.
+/// measured health allows it. The length is not randomized per request
+/// (`randomize_path` is only used for cover traffic), and the exit can read it
+/// from the return path.
 pub fn recommended_hops(engine: &NodeEngine) -> usize {
     let direct = direct_peers(engine).len();
     if direct < HOPS4_MIN_PEERS {

@@ -28,6 +28,8 @@ use super::messages::{NetworkError, NetworkMessage, OutgoingDatagram, SendFlags}
 use super::onion_transport::{
     self, OnionAssembly, OnionKind, OnionRequest, OnionReturnPath, RelayEvent,
 };
+use super::punch::PunchTrust;
+use super::return_keys::{PendingReturn, ReturnKeys, MAX_RETURN_KEY_TTL};
 
 /// Peers that have been silent for this long are removed from the table.
 /// Any authenticated message refreshes a peer, and the heartbeat pings every
@@ -36,6 +38,13 @@ pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long a bootstrap dial waits for a Pong before giving up.
 const BOOTSTRAP_DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long one entry relay gets to acknowledge a return key, and how often
+/// the registration is repeated meanwhile.
+const RETURN_KEY_WAIT: Duration = Duration::from_millis(1500);
+const RETURN_KEY_RESEND: Duration = Duration::from_millis(400);
+/// Entry relays one request may try to register with.
+const MAX_ENTRY_ATTEMPTS: usize = 3;
 
 /// Longest jittered pause before a failover seed is dialled.
 ///
@@ -235,8 +244,10 @@ pub struct NodeEngine {
     onion_subscribers: loops::OnionSubscribers,
     /// Listeners for onion requests that carry an answer circuit.
     onion_request_subscribers: loops::OnionRequestSubscribers,
-    /// In-flight request/reply circuits, keyed by request id.
-    pending_onion_replies: loops::PendingOnionReplies,
+    /// One-time return keys of the in-flight request/reply circuits.
+    return_keys: Arc<Mutex<ReturnKeys>>,
+    /// Which rendezvous peers may make this node send punch probes.
+    punch_trust: Arc<Mutex<PunchTrust>>,
     /// Listeners for relayed onion cells (relay-credit accounting).
     relay_subscribers: loops::RelaySubscribers,
     /// Listeners for rendezvous work (seed-credit accounting).
@@ -299,7 +310,8 @@ impl NodeEngine {
             onion_assembly: Arc::new(Mutex::new(OnionAssembly::default())),
             onion_subscribers: Arc::new(Mutex::new(Vec::new())),
             onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
-            pending_onion_replies: Arc::new(Mutex::new(HashMap::new())),
+            return_keys: Arc::new(Mutex::new(ReturnKeys::default())),
+            punch_trust: Arc::new(Mutex::new(PunchTrust::default())),
             relay_subscribers: Arc::new(Mutex::new(Vec::new())),
             rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),
             running: Arc::new(Mutex::new(false)),
@@ -410,7 +422,8 @@ impl NodeEngine {
         let onion_assembly = Arc::clone(&self.onion_assembly);
         let onion_subscribers = Arc::clone(&self.onion_subscribers);
         let onion_request_subscribers = Arc::clone(&self.onion_request_subscribers);
-        let pending_onion_replies = Arc::clone(&self.pending_onion_replies);
+        let return_keys = Arc::clone(&self.return_keys);
+        let punch_trust = Arc::clone(&self.punch_trust);
         let relay_subscribers = Arc::clone(&self.relay_subscribers);
         let rendezvous_subscribers = Arc::clone(&self.rendezvous_subscribers);
         let onion_outgoing = self.outgoing_tx.clone();
@@ -446,6 +459,7 @@ impl NodeEngine {
                     routing: routing_for_handler,
                     relay_routes: relay_routes_for_handler,
                     advertised_addr,
+                    punch_trust,
                 },
             )
             .await;
@@ -505,7 +519,8 @@ impl NodeEngine {
                     onion_assembly,
                     onion_subscribers,
                     onion_request_subscribers,
-                    pending_onion_replies,
+                    return_keys,
+                    return_registry: Mutex::new(Default::default()),
                     relay_subscribers,
                     rendezvous_subscribers,
                     outgoing_tx: onion_outgoing,
@@ -1092,8 +1107,8 @@ impl NodeEngine {
     }
 
     /// Subscribe to messages delivered by an onion exit. The tuple carries the
-    /// message's signed originator key; there is deliberately no source address
-    /// (the onion path hides it). The queue is bounded like [`Self::subscribe`].
+    /// key that signed the message; there is deliberately no source address
+    /// (the request does not carry one). The queue is bounded like [`Self::subscribe`].
     pub fn subscribe_onion(&self) -> mpsc::Receiver<(PublicKey, NetworkMessage)> {
         let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
         self.onion_subscribers.lock().unwrap().push(tx);
@@ -1192,13 +1207,22 @@ impl NodeEngine {
 
     /// Send a request through an onion circuit and wait for the exit's answer.
     ///
-    /// The request carries a return path built from the second-to-last relay
-    /// of `path` back through the earlier relays to this node, so the exit can
-    /// reply without ever learning this node's address. Every request is
-    /// retransmitted (with fresh cells) a few times within `timeout`, because
-    /// UDP can drop any of the multi-cell fragments. A retransmission can
-    /// therefore be delivered more than once; requests should be idempotent
-    /// (reads, lookups) or carry their own application-level dedup.
+    /// The request carries a return path: the earlier relays of `path` in
+    /// reverse, ending at a one-time X25519 key that the entry relay agreed to
+    /// forward to this node. The exit therefore sees the relays but neither
+    /// this node's address nor its long-term onion key. **The signature still
+    /// names this node's identity**; use [`Self::send_onion_request_as`] with a
+    /// throwaway key when the exit must not learn who is asking.
+    ///
+    /// If the entry relay does not acknowledge the key, another entry is tried
+    /// (the exit is never changed), and otherwise the call fails with
+    /// [`NetworkError::ReturnKeyUnacknowledged`] without sending the request.
+    ///
+    /// Every request is retransmitted (with fresh cells) a few times within
+    /// `timeout`, because UDP can drop any of the multi-cell fragments. A
+    /// retransmission can therefore be delivered more than once; requests
+    /// should be idempotent (reads, lookups) or carry their own
+    /// application-level dedup.
     pub async fn send_onion_request(
         &self,
         path: &[DhPublicKey],
@@ -1227,34 +1251,57 @@ impl NodeEngine {
         let mut request_id = [0u8; 16];
         OsRng.fill_bytes(&mut request_id);
         let (tx, mut rx) = mpsc::channel(1);
-        self.pending_onion_replies
-            .lock()
-            .unwrap()
-            .insert(request_id, tx);
+        // Removes this request's keys however the future ends.
+        let _forget = ForgetReturnKeys {
+            keys: &self.return_keys,
+            request_id,
+        };
+        let identified = signing_key.public == self.config.keypair.public;
 
         let start = tokio::time::Instant::now();
         let deadline = start + timeout;
         // Sequential failover: the first attempt uses the caller's path; a
         // slow or lossy entry relay stalls the whole circuit (TCP/Tor's core
-        // failure), so a stalled attempt fails over to the best-ranked
-        // alternate entry. Strictly one request is ever in flight: concurrent
-        // duplicates would each earn a full (possibly bulk) reply and
-        // collapse the per-source cell budget under load. Same request_id,
-        // so a late reply to an earlier attempt still resolves the wait.
+        // failure), so a stalled attempt fails over to another entry. Strictly
+        // one request is ever in flight: concurrent duplicates would each earn
+        // a full (possibly bulk) reply and collapse the per-source cell budget
+        // under load. Same request_id, so a late reply to an earlier attempt
+        // still resolves the wait.
         let mut attempt = 0u32;
-        let mut active_path = path.to_vec();
-        let mut active_return = self.build_return_path(&active_path)?;
-        let mut active_addr = self
-            .onion_address(&active_path[0])
-            .ok_or_else(|| NetworkError::PeerNotFound(active_path[0].to_hex()))?;
-        let result = loop {
+        let mut candidate = path.to_vec();
+        let mut tried: Vec<DhPublicKey> = Vec::new();
+        // The last circuit whose return key was acknowledged.
+        let mut circuit: Option<(Vec<DhPublicKey>, SocketAddr, OnionReturnPath)> = None;
+        loop {
+            let registered = self
+                .prepare_circuit(&candidate, request_id, identified, &tx, deadline)
+                .await;
+            match registered {
+                Ok((addr, return_path)) => circuit = Some((candidate.clone(), addr, return_path)),
+                Err(error) => {
+                    self.record_onion_failure(&candidate[..1]);
+                    tried.push(candidate[0]);
+                    if tried.len() < MAX_ENTRY_ATTEMPTS && tokio::time::Instant::now() < deadline {
+                        if let Some(alternate) = self.failover_path(path, &tried) {
+                            candidate = alternate;
+                            continue;
+                        }
+                    }
+                    if circuit.is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+            let Some((active_path, active_addr, active_return)) = circuit.as_ref() else {
+                return Err(NetworkError::ReturnKeyUnacknowledged);
+            };
             self.send_onion_framed(
                 signing_key,
-                active_addr,
-                &active_path,
+                *active_addr,
+                active_path,
                 OnionKind::Request,
                 request_id,
-                Some(&active_return),
+                Some(active_return),
                 message,
             )?;
             // Fast paths answer far inside the budget, so the first attempt
@@ -1263,8 +1310,8 @@ impl NodeEngine {
             // duplicate their bulk replies into a congestion spiral.
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                self.record_onion_failure(&active_path);
-                break Err(NetworkError::Timeout);
+                self.record_onion_failure(active_path);
+                return Err(NetworkError::Timeout);
             }
             let wait = if attempt == 0 {
                 remaining.min((timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(5)))
@@ -1273,66 +1320,125 @@ impl NodeEngine {
             };
             match tokio::time::timeout(wait, rx.recv()).await {
                 Ok(Some(reply)) => {
-                    self.record_onion_success(&active_path, start.elapsed());
+                    self.record_onion_success(active_path, start.elapsed());
                     if attempt > 0 {
                         self.metrics.record_onion_hedged();
                     }
-                    break Ok(reply);
+                    return Ok(reply);
                 }
-                Ok(None) => break Err(NetworkError::Timeout),
+                Ok(None) => return Err(NetworkError::Timeout),
                 Err(_) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        self.record_onion_failure(&active_path);
-                        break Err(NetworkError::Timeout);
-                    }
                     // Mark this entry suspect and fail over to a better one.
-                    self.record_onion_failure(&active_path);
-                    attempt += 1;
-                    if let Some(alt) = self.failover_path(path) {
-                        active_path = alt;
-                        if let Ok(ret) = self.build_return_path(&active_path) {
-                            if let Some(addr) = self.onion_address(&active_path[0]) {
-                                active_return = ret;
-                                active_addr = addr;
-                            }
-                        }
+                    self.record_onion_failure(active_path);
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(NetworkError::Timeout);
                     }
+                    attempt += 1;
+                    tried.push(active_path[0]);
+                    candidate = self
+                        .failover_path(path, &tried)
+                        .unwrap_or_else(|| active_path.clone());
                 }
             }
-        };
-        self.pending_onion_replies
-            .lock()
-            .unwrap()
-            .remove(&request_id);
-        result
+        }
     }
 
-    /// Alternate path for a failover retry: keep the caller's exit/middle but
-    /// swap a failing entry for the best-ranked spare relay.
-    fn failover_path(&self, original: &[DhPublicKey]) -> Option<Vec<DhPublicKey>> {
-        // `select_onion_path` only returns a path with exactly this many hops,
-        // so an alternate is always usable once it exists.
-        let spare = self.select_onion_path(original.len())?;
-        // Prefer a path whose entry differs (the slow hop is usually first).
-        if spare[0] != original[0] {
-            return Some(spare);
+    /// Register a fresh return key with the entry relay of `path` and build the
+    /// return path that names it. Returns the entry's address and that path.
+    async fn prepare_circuit(
+        &self,
+        path: &[DhPublicKey],
+        request_id: [u8; 16],
+        identified: bool,
+        waiter: &mpsc::Sender<NetworkMessage>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(SocketAddr, OnionReturnPath), NetworkError> {
+        let entry = self
+            .peer_table
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .find(|key| DhPublicKey::from_ed25519(key) == Some(path[0]))
+            .ok_or_else(|| NetworkError::PeerNotFound(path[0].to_hex()))?;
+        let keypair = DhKeypair::generate();
+        let return_key = keypair.public;
+        let return_path = self.build_return_path(path, return_key)?;
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        {
+            let mut keys = self.return_keys.lock().unwrap();
+            keys.pending.insert(
+                return_key.0,
+                PendingReturn {
+                    keypair,
+                    request_id,
+                    entry,
+                    identified,
+                    assembly: OnionAssembly::default(),
+                    waiter: waiter.clone(),
+                },
+            );
+            keys.acks.insert((entry, return_key.0), ack_tx);
         }
-        // Same entry ranked best: try any peer not in the original path.
-        let peers: Vec<DhPublicKey> = {
-            let table = self.peer_table.lock().unwrap();
-            table
-                .keys()
-                .filter(|k| **k != self.config.keypair.public)
-                .filter_map(DhPublicKey::from_ed25519)
-                .filter(|dh| !original.contains(dh))
-                .collect()
+
+        let now = tokio::time::Instant::now();
+        let lifetime = (deadline.saturating_duration_since(now) + Duration::from_secs(2))
+            .min(MAX_RETURN_KEY_TTL);
+        let register = NetworkMessage::ReturnKeyRegister {
+            return_key: return_key.0,
+            ttl_secs: lifetime.as_secs() as u16,
         };
-        let mut alt = original.to_vec();
-        if let Some(entry) = peers.first() {
-            alt[0] = *entry;
-            return Some(alt);
+        let give_up = deadline.min(now + RETURN_KEY_WAIT);
+        let accepted = loop {
+            self.send_to_with(&entry, register.clone(), SendFlags::E2EE)?;
+            let resend = give_up.min(tokio::time::Instant::now() + RETURN_KEY_RESEND);
+            match tokio::time::timeout_at(resend, ack_rx.recv()).await {
+                Ok(answer) => break answer == Some(true),
+                Err(_) if tokio::time::Instant::now() >= give_up => break false,
+                Err(_) => {}
+            }
+        };
+        if !accepted {
+            self.return_keys
+                .lock()
+                .unwrap()
+                .pending
+                .remove(&return_key.0);
+            return Err(NetworkError::ReturnKeyUnacknowledged);
         }
-        None
+        let addr = self
+            .onion_address(&path[0])
+            .ok_or_else(|| NetworkError::PeerNotFound(path[0].to_hex()))?;
+        Ok((addr, return_path))
+    }
+
+    /// Alternate path for a failover retry: the caller's exit is always kept
+    /// (a different exit could not answer, and must not see the request) and
+    /// the failing entry is replaced by the best-ranked relay not yet tried.
+    fn failover_path(
+        &self,
+        original: &[DhPublicKey],
+        tried: &[DhPublicKey],
+    ) -> Option<Vec<DhPublicKey>> {
+        let exit = *original.last()?;
+        let relays: Vec<DhPublicKey> = self
+            .ranked_direct_keys_including_avoided()
+            .iter()
+            .filter_map(DhPublicKey::from_ed25519)
+            .filter(|dh| *dh != exit && !tried.contains(dh))
+            .collect();
+        // Prefer a relay outside the path; a swarm with none to spare can
+        // still move a middle relay to the front.
+        let entry = *relays
+            .iter()
+            .find(|dh| !original.contains(dh))
+            .or_else(|| relays.first())?;
+        let mut alternate = original.to_vec();
+        match alternate.iter().position(|hop| *hop == entry) {
+            Some(index) => alternate.swap(0, index),
+            None => alternate[0] = entry,
+        }
+        Some(alternate)
     }
 
     /// Answer an onion request through its return path. The reply obeys the
@@ -1360,9 +1466,13 @@ impl NodeEngine {
     }
 
     /// Build the return leg of a circuit: the outbound path without its exit
-    /// (which is the responder), traversed backwards, then this node's own
-    /// onion key as the final destination.
-    fn build_return_path(&self, path: &[DhPublicKey]) -> Result<OnionReturnPath, NetworkError> {
+    /// (which is the responder), traversed backwards, then the one-time
+    /// `return_key` the entry relay forwards to this node.
+    fn build_return_path(
+        &self,
+        path: &[DhPublicKey],
+        return_key: DhPublicKey,
+    ) -> Result<OnionReturnPath, NetworkError> {
         if path.len() < 3 {
             return Err(NetworkError::InvalidMessage);
         }
@@ -1372,7 +1482,7 @@ impl NodeEngine {
             .ok_or_else(|| NetworkError::PeerNotFound(entry.to_hex()))?;
         let mut return_hops: Vec<DhPublicKey> =
             path[..path.len() - 1].iter().rev().copied().collect();
-        return_hops.push(self.dh_keypair.public);
+        return_hops.push(return_key);
         if crate::onion::validate_path(&return_hops).is_err() {
             return Err(NetworkError::InvalidMessage);
         }
@@ -1786,6 +1896,7 @@ impl NodeEngine {
                 // NAT mapping, so do not require address equality.
                 Ok(Some((_from, NetworkMessage::Pong { nonce: echoed }))) if echoed == nonce => {
                     self.metrics.record_peer_dial(true);
+                    self.punch_trust.lock().unwrap().dialled(pubkey);
                     self.reliability
                         .lock()
                         .unwrap()
@@ -1826,12 +1937,25 @@ impl NodeEngine {
         target: PublicKey,
         timeout: Duration,
     ) -> Result<PeerInfo, NetworkError> {
+        // Prefer a rendezvous this node chose: the target only honours signals
+        // from one it contacted itself, which is usually a shared seed.
         let rendezvous = {
             let peers = self.peer_table.lock().unwrap();
+            let trust = self.punch_trust.lock().unwrap();
+            let routes = self.relay_routes.lock().unwrap();
+            let chosen = |key: &PublicKey| {
+                trust.has_dialled(key)
+                    || self
+                        .config
+                        .bootstrap_peers
+                        .iter()
+                        .any(|peer| peer.public_key == *key)
+            };
             peers
                 .keys()
                 .copied()
-                .find(|key| *key != target && !self.relay_routes.lock().unwrap().contains_key(key))
+                .filter(|key| *key != target && !routes.contains_key(key))
+                .max_by_key(|key| chosen(key))
         }
         .ok_or_else(|| NetworkError::PeerNotFound("no rendezvous peer".to_string()))?;
         self.hole_punch_via(rendezvous, target, timeout).await
@@ -1853,6 +1977,10 @@ impl NodeEngine {
 
         let (tx, mut rx) = mpsc::channel(1);
         self.punch_waiters.lock().unwrap().insert(target, tx);
+        self.punch_trust
+            .lock()
+            .unwrap()
+            .asked(rendezvous, target, Instant::now());
         let _ = self.send_to(&rendezvous, NetworkMessage::PunchRequest { target });
 
         let probe = crate::net::encode_punch_probe(&self.config.keypair, rand::random());
@@ -2155,6 +2283,20 @@ pub fn best_effort_local_ip(preferred_family: SocketAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|a| a.ip())
 }
 
+/// Removes one request's return keys when the request future is dropped.
+struct ForgetReturnKeys<'a> {
+    keys: &'a Mutex<ReturnKeys>,
+    request_id: [u8; 16],
+}
+
+impl Drop for ForgetReturnKeys<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.forget(&self.request_id);
+        }
+    }
+}
+
 impl Clone for NodeEngine {
     fn clone(&self) -> Self {
         Self {
@@ -2174,7 +2316,8 @@ impl Clone for NodeEngine {
             onion_assembly: Arc::clone(&self.onion_assembly),
             onion_subscribers: Arc::clone(&self.onion_subscribers),
             onion_request_subscribers: Arc::clone(&self.onion_request_subscribers),
-            pending_onion_replies: Arc::clone(&self.pending_onion_replies),
+            return_keys: Arc::clone(&self.return_keys),
+            punch_trust: Arc::clone(&self.punch_trust),
             relay_subscribers: Arc::clone(&self.relay_subscribers),
             rendezvous_subscribers: Arc::clone(&self.rendezvous_subscribers),
             running: Arc::clone(&self.running),

@@ -40,8 +40,9 @@ indexer) enforces it, not just the UI that happens to display the title.
 ## 1. Onion routing layer (`pwb-core::onion`)
 
 Sphinx-style fixed-size onion cells over UDP. Every cell has an identical wire
-image so traffic analysis cannot distinguish query type, path length, hop count,
-or payload size.
+image, so a single cell does not show query type, path length, hop count, or
+payload size. The ephemeral key and payload ciphertext do not change between
+hops, so colluding relays can link cells.
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
@@ -54,7 +55,7 @@ or payload size.
 ### Path rules
 
 - Every active path contains **3..=6 distinct** relays (enforced by `validate_path`).
-- A uniformly random number of dummy relays is scattered over the route's interior gaps; entry and exit are preserved.
+- `randomize_path` scatters a uniformly random number of dummy relays over a route's interior gaps, preserving entry and exit. Only cover traffic uses it; request paths are 3 to 5 relays and not randomized.
 - Intermediate relays cannot determine whether their next hop is another relay or the final destination — the only observable is the peeled cell's action (`FORWARD`/`DELIVER`) plus forward framing; no position, path length, or "final hop" flag exists.
 
 ### Cover traffic
@@ -85,13 +86,44 @@ the 48 KiB maximum when it does not fit. The fragment count therefore takes
 only one of two values per circuit and cannot fingerprint a bulk transfer's
 size; recipients read `payload len` and discard the authenticated padding.
 
-A request may carry a **return path**: the relays to traverse (entry first,
-ending at the originator's own onion key) plus the entry hop's dial address.
-The originator derives it from the outbound path without its exit (the
-responder), reversed, so an exit replies to its previous hop and never sees the
-origin. `OnionKind::Reply` frames reuse the request id and carry no return
-path; `NodeEngine::send_onion_request` waits for the correlated reply, and
-`NodeEngine::send_onion_reply` answers an `OnionRequest`. `pwb-node
+A request may carry a **return path**: the relays to traverse (entry first)
+plus the first one's dial address. The originator derives it from the outbound
+path without its exit (the responder), reversed, and ends it with a **one-time
+X25519 return key**, never its own onion key.
+`OnionKind::Reply` frames reuse the request id and carry no return path;
+`NodeEngine::send_onion_request` waits for the correlated reply, and
+`NodeEngine::send_onion_reply` answers an `OnionRequest`.
+
+#### Return key registration
+
+Before sending, the originator registers the key with the **entry relay** of
+the outbound path (the last relay of the return path):
+
+```
+ReturnKeyRegister { return_key: [u8; 32], ttl_secs: u16 }   originator -> entry, SendFlags::E2EE
+ReturnKeyAck      { return_key: [u8; 32], accepted: bool }  entry -> originator
+```
+
+- Accepted only in a direct envelope (not through `RelayDeliver`); the entry
+  maps the key to the datagram's source address.
+- The entry forwards a `FORWARD` cell naming a registered key to that address.
+  Known peers are resolved first.
+- Lifetime is capped at 60 s. At most 256 keys per peer (the peer's oldest is
+  dropped) and 4096 in total (further keys are refused). A key cannot be
+  re-registered by another peer.
+- The originator resends every 400 ms for up to 1.5 s. With no acceptance it
+  tries another entry relay, keeping the exit, and after three entries fails
+  with `ReturnKeyUnacknowledged`. No request cell is sent unacknowledged.
+
+Both variants are additive JSON (no wire-version bump), and `PON4` framing is
+unchanged. **Compatibility:** exit and middle relays need no change. An entry
+relay that predates these messages ignores them, so an upgraded originator does
+not use it as an entry; a swarm with no upgraded relay cannot serve its private
+lookups or onion chat until one upgrades. An older originator still works
+through upgraded relays but still names its long-term key. The reply is only
+accepted on the one-time key, from the entry relay's address.
+
+`pwb-node
 --private-search` uses this circuit for `search.plain` queries, and the node
 answers onion-delivered `SearchQuery`/`FetchArtifact` requests.
 
@@ -229,9 +261,10 @@ equal the envelope signer). Delivery picks one of three routes
   registered address (through its relay for relay-routed peers). The
   default, and what `ChatService::send` does.
 - **Onion** — sealed first with `seal_message()`, then carried across a
-  three-hop circuit (`send_onion`). Relays and the exit only ever see the
+  three-hop circuit (`send_onion_request`). The relays only ever see the
   sealed payload; the exit's E2EE receiver path opens it and hands the inner
-  `Chat` to the onion subscription, so no relay learns who is talking.
+  `Chat` to the onion subscription. The recipient learns who sent it; the other
+  relays cannot read it, though colluding relays can link its cells.
 - **Auto** — prefer the circuit; when one cannot be built (fewer than three
   direct peers), fall back to the direct route and record a visible note on
   the page instead of silently revealing both addresses.
@@ -501,7 +534,11 @@ behind symmetric NAT or CGNAT communicate:
 
 - **Rendezvous hole punching.** A peer sends `PunchRequest { target }` to a
   connected rendezvous. The rendezvous answers each side with `PunchSignal`
-  carrying the other side's observed source address. Both sides emit signed
+  carrying the other side's observed source address. A signal is honoured only
+  from a rendezvous the node asked for that target within 10 s, or one it
+  dialled itself or configured as a bootstrap peer (the target asks nothing),
+  and only for an address the rendezvous could have observed. Both sides emit
+  signed
   113-byte probe datagrams (`PWBPUNCH1 || nonce || key || signature`) so their
   NAT mappings open, then prove the path with a normal `Ping`/`Pong`. Probes
   are per-source rate-limited and always answered with a same-size probe, so

@@ -34,9 +34,13 @@ mod envelope;
 mod loops;
 mod messages;
 mod onion_transport;
+mod punch;
 pub mod reliability;
+mod return_keys;
 pub use reliability::{PendingSend, ReliabilityTracker};
 
+#[cfg(test)]
+mod privacy_tests;
 #[cfg(test)]
 mod tests;
 

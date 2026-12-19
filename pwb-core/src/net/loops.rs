@@ -27,6 +27,8 @@ use super::messages::{
     RoomPostWire, MAX_CHAT_TEXT, PUNCH_MAGIC,
 };
 use super::onion_transport::{self, OnionAssembly, OnionKind, OnionRequest, RelayEvent};
+use super::punch::PunchTrust;
+use super::return_keys::{ReturnKeys, ReturnRegistry};
 
 /// Application-level listener for inbound, already-authenticated messages.
 pub(super) type MessageSink = mpsc::Sender<(SocketAddr, NetworkMessage)>;
@@ -45,11 +47,6 @@ pub(super) type OnionRequestSink = mpsc::Sender<OnionRequest>;
 
 /// The set of registered onion-request listeners.
 pub(super) type OnionRequestSubscribers = Arc<Mutex<Vec<OnionRequestSink>>>;
-
-/// In-flight `send_onion_request` callers, keyed by request id. A reply
-/// delivered by an onion exit resolves here instead of being treated as a new
-/// inbound request.
-pub(super) type PendingOnionReplies = Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<NetworkMessage>>>>;
 
 /// One relay-event listener (relay-credit accounting).
 pub(super) type RelaySink = mpsc::Sender<RelayEvent>;
@@ -275,7 +272,8 @@ pub(super) struct InboundState {
     pub onion_assembly: Arc<Mutex<OnionAssembly>>,
     pub onion_subscribers: OnionSubscribers,
     pub onion_request_subscribers: OnionRequestSubscribers,
-    pub pending_onion_replies: PendingOnionReplies,
+    pub return_keys: Arc<Mutex<ReturnKeys>>,
+    pub return_registry: Mutex<ReturnRegistry>,
     pub relay_subscribers: RelaySubscribers,
     pub rendezvous_subscribers: RendezvousSubscribers,
     pub outgoing_tx: mpsc::Sender<OutgoingDatagram>,
@@ -306,6 +304,7 @@ pub(super) struct HandlerState {
     /// This node's dialable address, used as the origin address when wrapping
     /// a reply for a relayed peer.
     pub advertised_addr: SocketAddr,
+    pub(super) punch_trust: Arc<Mutex<PunchTrust>>,
 }
 
 /// Borrowed view of [`HandlerState`] for one message.
@@ -317,6 +316,7 @@ struct ProcessContext<'a> {
     routing: &'a Arc<Mutex<RoutingTable>>,
     relay_routes: &'a Arc<Mutex<HashMap<PublicKey, PublicKey>>>,
     advertised_addr: SocketAddr,
+    pub(super) punch_trust: &'a Arc<Mutex<PunchTrust>>,
 }
 
 /// Internal message handler loop.
@@ -334,6 +334,7 @@ pub(super) async fn message_handler_loop(
         routing,
         relay_routes,
         advertised_addr,
+        punch_trust,
     } = state;
     let context = ProcessContext {
         peer_table: &peer_table,
@@ -343,6 +344,7 @@ pub(super) async fn message_handler_loop(
         routing: &routing,
         relay_routes: &relay_routes,
         advertised_addr,
+        punch_trust: &punch_trust,
     };
     while *running.lock().unwrap() {
         tokio::select! {
@@ -959,6 +961,34 @@ pub(super) async fn receiver_loop(
                 // The whole datagram is what the newcomer cost this node in
                 // verified bytes; the join event meters exactly that.
                 register_peer(&state, &message.sender, message.from, len as u64);
+                // Return keys are handled here and only for direct datagrams:
+                // a relayed registration carries a self-declared address.
+                match decoded {
+                    NetworkMessage::ReturnKeyRegister {
+                        return_key,
+                        ttl_secs,
+                    } => {
+                        register_return_key(
+                            &state,
+                            &message.sender,
+                            message.from,
+                            return_key,
+                            ttl_secs,
+                        );
+                        continue;
+                    }
+                    NetworkMessage::ReturnKeyAck {
+                        return_key,
+                        accepted,
+                    } => {
+                        let keys = state.return_keys.lock().unwrap();
+                        if let Some(waiter) = keys.acks.get(&(message.sender, return_key)) {
+                            let _ = waiter.try_send(accepted);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 // A slow handler drops traffic instead of growing the queue;
                 // UDP already treats loss as normal, and the per-peer bucket
                 // keeps one sender from monopolising the queue.
@@ -1032,6 +1062,117 @@ fn register_peer_at(state: &InboundState, sender: &PublicKey, from: SocketAddr, 
     }
 }
 
+/// Record a peer's one-time return key and tell it whether that worked.
+fn register_return_key(
+    state: &InboundState,
+    owner: &PublicKey,
+    addr: SocketAddr,
+    return_key: [u8; 32],
+    ttl_secs: u16,
+) {
+    let accepted = return_key != state.local_dh.public.0
+        && state.return_registry.lock().unwrap().register(
+            *owner,
+            addr,
+            return_key,
+            Duration::from_secs(u64::from(ttl_secs)),
+            Instant::now(),
+        );
+    let ack = NetworkMessage::ReturnKeyAck {
+        return_key,
+        accepted,
+    };
+    let Some(recipient) = DhPublicKey::from_ed25519(owner) else {
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(&ack) else {
+        return;
+    };
+    let Ok(datagrams) = envelope::encode_for(
+        &state.local_keypair,
+        &recipient,
+        state.seq.fetch_add(1, Ordering::Relaxed),
+        unix_time(),
+        &bytes,
+    ) else {
+        return;
+    };
+    for datagram in datagrams {
+        let _ = state.outgoing_tx.try_send((addr, datagram));
+    }
+}
+
+/// Try a cell that is not for this node's long-term key against the one-time
+/// keys registered with the relay it came from.
+///
+/// Such a key only ever accepts its own request's reply. It never forwards (the
+/// sender chose the path) and it ignores anything sealed to the identity unless
+/// the request was signed with it, so an exit cannot use a reply to test who
+/// the requester is.
+fn handle_return_cell(cell: &OnionCell, from: SocketAddr, state: &InboundState) {
+    let mut keys = state.return_keys.lock().unwrap();
+    let mut delivered = None;
+    {
+        let table = state.peer_table.lock().unwrap();
+        for entry in keys.pending.values_mut() {
+            if table.get(&entry.entry).map(|peer| peer.address) != Some(from) {
+                continue;
+            }
+            if let Ok(Some(peeled)) = cell.peel(&entry.keypair) {
+                delivered = Some((entry, peeled));
+                break;
+            }
+        }
+    }
+    let Some((entry, peeled)) = delivered else {
+        return;
+    };
+    let (OnionAction::Deliver, Some(payload)) = (peeled.action, peeled.payload) else {
+        return;
+    };
+    let Some(inner) = entry.assembly.insert(&payload, Instant::now()) else {
+        return;
+    };
+    let Some(decoded) = onion_transport::decode_message(&inner) else {
+        return;
+    };
+    if decoded.kind != OnionKind::Reply || decoded.request_id != entry.request_id {
+        return;
+    }
+    let Ok(message) = serde_json::from_slice::<NetworkMessage>(&decoded.message) else {
+        return;
+    };
+    if matches!(message, NetworkMessage::Sealed { .. }) && !entry.identified {
+        return;
+    }
+    if let Some(message) = accept_onion_message(message, &decoded.sender, state) {
+        let _ = entry.waiter.try_send(message);
+    }
+}
+
+/// The checks every onion-delivered message passes before anything uses it,
+/// opening an end-to-end seal on the way.
+fn accept_onion_message(
+    mut message: NetworkMessage,
+    signer: &PublicKey,
+    state: &InboundState,
+) -> Option<NetworkMessage> {
+    if !claimed_identity_matches(&message, signer) || !payload_signature_valid(&message) {
+        return None;
+    }
+    // The originator may seal the payload end-to-end: the exit only routes it,
+    // so open it here before anything downstream sees it.
+    if matches!(message, NetworkMessage::Sealed { .. }) {
+        let Some(opened) = open_sealed(message, signer, state) else {
+            state.metrics.record_e2ee_dropped();
+            return None;
+        };
+        message = opened;
+        state.metrics.record_e2ee_opened();
+    }
+    payload_well_formed(&message).then_some(message)
+}
+
 /// Peel, forward, or deliver one inbound onion cell.
 ///
 /// Authorisation is the cell's per-hop AEAD: only the addressed relay can
@@ -1044,6 +1185,7 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
         return;
     };
     let Ok(Some(peeled)) = cell.peel(&state.local_dh) else {
+        handle_return_cell(&cell, from, state);
         return;
     };
 
@@ -1057,7 +1199,12 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
             let Some(forward) = peeled.forward else {
                 return;
             };
-            let Some(addr) = resolve_onion_address(state, &next) else {
+            // A known peer first, then a registered one-time return key.
+            let addr = resolve_onion_address(state, &next).or_else(|| {
+                let registry = state.return_registry.lock().unwrap();
+                registry.lookup(&next, Instant::now())
+            });
+            let Some(addr) = addr else {
                 // Refuse the cell at once when the next hop is not a known
                 // peer; never hold it or send to an unverified address.
                 warn_dropped_forward(&next, "is not a known peer");
@@ -1092,63 +1239,37 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
             let Some(decoded) = onion_transport::decode_message(&inner) else {
                 return;
             };
-            let Ok(mut message) = serde_json::from_slice::<NetworkMessage>(&decoded.message) else {
+            // Replies are only accepted on the one-time key of their request
+            // (`handle_return_cell`), never on the long-term key.
+            if decoded.kind != OnionKind::Request {
+                return;
+            }
+            let Ok(message) = serde_json::from_slice::<NetworkMessage>(&decoded.message) else {
                 return;
             };
-            if !claimed_identity_matches(&message, &decoded.sender)
-                || !payload_signature_valid(&message)
-            {
+            let Some(message) = accept_onion_message(message, &decoded.sender, state) else {
                 return;
-            }
-            // The originator may seal the payload end-to-end: the exit only
-            // routes it, so open it here before anything downstream sees it.
-            if matches!(message, NetworkMessage::Sealed { .. }) {
-                let Some(opened) = open_sealed(message, &decoded.sender, state) else {
-                    state.metrics.record_e2ee_dropped();
-                    return;
-                };
-                message = opened;
-                state.metrics.record_e2ee_opened();
-            }
-            if !payload_well_formed(&message) {
-                return;
-            }
+            };
 
             // Delivery is the exit role, not relaying: it earns no relay
             // credit (only forwarded cells do), which also stops a sender
             // from minting by sealing valid messages to this node.
-            match decoded.kind {
-                // A reply resolves the matching in-flight request wait; it is
-                // never surfaced as a new inbound request.
-                OnionKind::Reply => {
-                    let waiter = state
-                        .pending_onion_replies
-                        .lock()
-                        .unwrap()
-                        .remove(&decoded.request_id);
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.try_send(message);
-                    }
-                }
-                OnionKind::Request => {
-                    state.metrics.record_onion_request();
-                    let request = OnionRequest {
-                        sender: decoded.sender,
-                        request_id: decoded.request_id,
-                        return_path: decoded.return_path,
-                        message: message.clone(),
-                    };
-                    try_deliver(
-                        &mut state.onion_request_subscribers.lock().unwrap(),
-                        request,
-                    );
-                    // Legacy listener: originator and message only.
-                    try_deliver(
-                        &mut state.onion_subscribers.lock().unwrap(),
-                        (decoded.sender, message.clone()),
-                    );
-                }
-            }
+            state.metrics.record_onion_request();
+            let request = OnionRequest {
+                sender: decoded.sender,
+                request_id: decoded.request_id,
+                return_path: decoded.return_path,
+                message: message.clone(),
+            };
+            try_deliver(
+                &mut state.onion_request_subscribers.lock().unwrap(),
+                request,
+            );
+            // Legacy listener: originator and message only.
+            try_deliver(
+                &mut state.onion_subscribers.lock().unwrap(),
+                (decoded.sender, message),
+            );
         }
     }
 }
@@ -1423,6 +1544,7 @@ async fn process_message(
         routing,
         relay_routes,
         advertised_addr,
+        punch_trust,
     } = context;
     match message {
         // Peer discovery: the sender is already registered by the receiver.
@@ -1539,10 +1661,23 @@ async fn process_message(
         }
 
         // A rendezvous says: this peer is trying to reach you; open your NAT
-        // mapping with a few signed probes. Only already-known peers are
-        // probed, so the signal is not an arbitrary UDP scanning primitive.
+        // mapping with a few signed probes. Only a rendezvous this node chose
+        // may say so (see `punch`), only about already-known peers, and only
+        // with an address it could legitimately have observed, so the signal
+        // is not a UDP reflector or scanning primitive.
         NetworkMessage::PunchSignal { from, from_addr } => {
             if from == config.keypair.public {
+                return;
+            }
+            let trusted = config
+                .bootstrap_peers
+                .iter()
+                .any(|peer| peer.public_key == *sender_key)
+                || punch_trust
+                    .lock()
+                    .unwrap()
+                    .accepts(sender_key, &from, Instant::now());
+            if !trusted || !acceptable_gossip_addr(sender_addr.ip(), from_addr) {
                 return;
             }
             if !peer_table.lock().unwrap().contains_key(&from) {
@@ -1980,7 +2115,8 @@ mod tests {
             onion_assembly: Arc::new(Mutex::new(OnionAssembly::default())),
             onion_subscribers: Arc::new(Mutex::new(Vec::new())),
             onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
-            pending_onion_replies: Arc::new(Mutex::new(HashMap::new())),
+            return_keys: Arc::default(),
+            return_registry: Mutex::default(),
             relay_subscribers: Arc::new(Mutex::new(vec![relay_tx])),
             rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),
             outgoing_tx,

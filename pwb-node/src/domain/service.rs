@@ -869,7 +869,9 @@ impl DomainService {
             let Ok(path) = privacy::select_path_dynamic(&self.engine, Some(exit)) else {
                 continue;
             };
-            let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
+            // Random: the node-wide counter also numbers identity-signed
+            // queries, which would link the two.
+            let query_id: u64 = rand::random();
             let mut challenge = [0u8; 32];
             rand::thread_rng().fill_bytes(&mut challenge);
             // The exit sees this throwaway circuit identity, not the browser's

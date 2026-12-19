@@ -1,9 +1,10 @@
 //! Layered Sphinx-Style Onion Cells (`pwb-core::onion`).
 //!
-//! Every onion-routed request travels as a **fixed-size 512-byte cell**. The
-//! uniform size (plus fully-encrypted routing slots and payload) means an
-//! observer — including the entry relay — cannot learn the query, the packet
-//! type, the path length, or the payload length from the wire image.
+//! Onion-routed messages travel in **fixed-size 512-byte cells**. The uniform
+//! size (plus encrypted routing slots and payload) means a cell does not show
+//! the query, the packet type, the path length, or the payload length to an
+//! observer or the entry relay. The cell's ephemeral key and payload ciphertext
+//! stay the same on every hop, so colluding relays can match cells.
 //!
 //! ## Cell layout (512 bytes)
 //!
@@ -52,9 +53,9 @@
 //! ## Roadmap hooks
 //!
 //! - **Randomized hop counts & dummy nodes** (TODO §2.2): [`randomize_path`]
-//!   builds every request's path from a caller-supplied active route
-//!   (`MIN_HOPS`=3 .. `MAX_LAYER_SLOTS`=6 hops) plus a uniformly random
-//!   number of dummy relays. Directives carry no position, length, or
+//!   builds a path from a caller-supplied active route (`MIN_HOPS`=3 ..
+//!   `MAX_LAYER_SLOTS`=6 hops) plus a uniformly random number of dummy relays.
+//!   Only cover traffic uses it today; request paths are not randomized. Directives carry no position, length, or
 //!   "final hop" flag, so an intermediate relay cannot tell whether its
 //!   [`OnionAction::Forward`] names another relay or the final destination
 //!   (locked in by

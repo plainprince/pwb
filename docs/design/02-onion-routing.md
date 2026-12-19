@@ -20,7 +20,9 @@ Fixed 512-byte cells:
 - 6 × 56-byte encrypted layer slots
 - 136-byte encrypted payload region
 
-The uniform wire image hides query, packet type, path length, and payload length.
+A single cell hides query, packet type, path length, and payload length. Cells
+are linkable across hops, and an exit reads the path length from the return
+path (see [security model](../security.md)).
 
 #### Key derivation
 
@@ -42,7 +44,7 @@ so every AEAD runs a single-use key with a safe zero nonce.
 
 ### `pwb-core::onion` — Random Hop Counts & Dummy Nodes
 
-- Randomized relay path lengths for every request (N ≥ 3 active hops + randomized dummy relay hops)
+- Randomized relay path lengths (N ≥ 3 active hops + randomized dummy relay hops). Used by cover traffic; requests do not use it yet
 - `randomize_path` / `randomize_path_with`:
   - Take a caller-supplied active route (3..=6 distinct hops, enforced by `validate_path`) plus a candidate pool
   - Draw a uniform `0..=` room count of dummy relays
@@ -86,7 +88,9 @@ Proven by `test_intermediate_cannot_tell_if_next_hop_is_destination`:
   LAN debugging and for users who accept that trade-off.
 - `pwb-node --private-search` uses the same circuit and return-path code, so a
   query originated by either binary is answered through the same exit
-  behaviour (the exit never learns the originator's address).
+  behaviour. The request names neither the originator's address nor its
+  long-term key: the return path ends at a one-time key registered with the
+  entry relay.
 
 ### Cover traffic
 

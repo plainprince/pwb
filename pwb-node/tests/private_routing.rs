@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pwb_core::crypto::{ContentId, Keypair};
-use pwb_core::net::{BootstrapPeer, NetworkMessage, NodeConfig, NodeEngine};
+use pwb_core::net::{BootstrapPeer, NetworkMessage, NodeConfig, NodeEngine, OnionRequest};
 use pwb_core::spec::{PlainNode, Tag};
 use pwb_node::domain::{DomainRegistry, DomainService};
 use pwb_node::federation::DistributedSearch;
@@ -114,10 +114,13 @@ fn spawn_responder(
     federation: Arc<DistributedSearch>,
     domain: Option<Arc<DomainService>>,
     host: Arc<ArtifactHost>,
+    seen: Arc<Mutex<Vec<OnionRequest>>>,
 ) -> tokio::task::JoinHandle<()> {
+    // Subscribe before returning, so no early request is missed.
+    let mut inbound = engine.subscribe_onion_requests();
     tokio::spawn(async move {
-        let mut inbound = engine.subscribe_onion_requests();
         while let Some(request) = inbound.recv().await {
+            seen.lock().unwrap().push(request.clone());
             if !request.can_reply() {
                 continue;
             }
@@ -199,6 +202,9 @@ async fn private_search_fetch_and_domain_resolution_use_onion_circuits() {
         "the test artifact spans several chunks"
     );
 
+    // Everything any exit receives, checked for the requester's identity below.
+    let seen = Arc::new(Mutex::new(Vec::<OnionRequest>::new()));
+
     // Every relay holds and indexes the document, so whichever three nodes are
     // responsible for the term can answer it.
     let mut relay_services = Vec::new();
@@ -243,6 +249,7 @@ async fn private_search_fetch_and_domain_resolution_use_onion_circuits() {
             Arc::clone(&federation),
             Some(Arc::clone(&service)),
             Arc::clone(&host),
+            Arc::clone(&seen),
         ));
     }
 
@@ -291,6 +298,39 @@ async fn private_search_fetch_and_domain_resolution_use_onion_circuits() {
         .expect("a circuit answers the private lookup")
         .expect("the relay knows the domain");
     assert_eq!(record.target_content_id, content_id);
+
+    // Search, fetch, and resolve all answered above. Nothing an exit received
+    // may name the requester.
+    {
+        let seen = seen.lock().unwrap();
+        let identity = requester.onion_key();
+        let identity_json = serde_json::to_string(&requester_key.public).unwrap();
+        let mut kinds = [false; 3];
+        for request in seen.iter() {
+            assert_ne!(request.sender, requester_key.public);
+            let path = request.return_path.as_ref().expect("a return path");
+            assert!(
+                !path.path.contains(&identity),
+                "identity onion key: {path:?}"
+            );
+            assert_ne!(path.first_hop, requester_addr);
+            let json = serde_json::to_string(&request.message).unwrap();
+            assert!(!json.contains(&identity_json), "identity in {json}");
+            match &request.message {
+                NetworkMessage::ShardQuery { query_id, .. } => {
+                    assert!(*query_id > u32::MAX as u64, "counter query id {query_id}");
+                    kinds[0] = true;
+                }
+                NetworkMessage::FetchArtifactChunk { .. } => kinds[1] = true,
+                NetworkMessage::DomainQuery { query_id, .. } => {
+                    assert!(*query_id > u32::MAX as u64, "counter query id {query_id}");
+                    kinds[2] = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(kinds, [true; 3], "search, fetch and resolve reached exits");
+    }
 
     // `--direct` remains a deliberate, explicit mode; the default enum is
     // onion. This guards against an accidental default flip.
@@ -360,7 +400,13 @@ async fn a_fresh_swarm_without_gossip_answers_a_private_query() {
             key.clone(),
         ));
         assert_eq!(federation.index_and_publish(&bytes), Some(content_id));
-        responder_handles.push(spawn_responder(engine.clone(), federation, None, host));
+        responder_handles.push(spawn_responder(
+            engine.clone(),
+            federation,
+            None,
+            host,
+            Arc::default(),
+        ));
     }
 
     requester.connect_bootstrap_verified().await;
@@ -468,7 +514,13 @@ async fn a_one_shot_private_search_dials_all_bootstrap_peers_first() {
             Some(content_id),
             "the seed indexes the test document"
         );
-        responder_handles.push(spawn_responder(engine.clone(), federation, None, host));
+        responder_handles.push(spawn_responder(
+            engine.clone(),
+            federation,
+            None,
+            host,
+            Arc::default(),
+        ));
     }
 
     // The old one-seed join leaves too small a table for a circuit.
