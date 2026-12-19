@@ -124,7 +124,16 @@ fn is_pwb_file_name(url: &str) -> bool {
 /// Decide whether `origin` may open `url`, returning the URL to load, or
 /// `None` when it is refused. `is_registered` reports whether a name is a
 /// known domain (domains win over files of the same name).
-pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) -> Option<String> {
+///
+/// With `private` true (private mode) even the user may open only ordinary
+/// local drive paths: a UNC, device or verbatim path would make the OS send
+/// packets outside the proxy.
+pub fn admit(
+    url: &str,
+    origin: Origin,
+    private: bool,
+    is_registered: impl Fn(&str) -> bool,
+) -> Option<String> {
     let url = url.trim();
     if url.starts_with("data:") {
         return Some(url.to_string());
@@ -134,7 +143,7 @@ pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) ->
     let path = explicit.or_else(|| looks_like_path(clean).then_some(clean));
     if let Some(path) = path {
         let allowed = match origin {
-            Origin::User => true,
+            Origin::User => !private || is_safe_local_path(path),
             Origin::LocalPage => is_safe_local_path(path),
             Origin::ListPage => explicit.is_some(),
             Origin::BuiltinPage | Origin::RemotePage => false,
@@ -143,7 +152,7 @@ pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) ->
     }
     // A relative `site.pwb` that is not a known name is a file.
     let may_open = match origin {
-        Origin::User => true,
+        Origin::User => !private || is_safe_local_path(clean),
         Origin::LocalPage => is_safe_local_path(clean),
         Origin::ListPage | Origin::BuiltinPage | Origin::RemotePage => false,
     };
@@ -213,11 +222,11 @@ mod tests {
             r"..\x",
             r"C:\x.pwb",
         ]) {
-            assert_eq!(admit(url, Origin::RemotePage, none), None, "{url}");
+            assert_eq!(admit(url, Origin::RemotePage, false, none), None, "{url}");
         }
         for url in ["welcome.plain", "club.non", "search.plain?q=a/b"] {
             assert_eq!(
-                admit(url, Origin::RemotePage, none).as_deref(),
+                admit(url, Origin::RemotePage, false, none).as_deref(),
                 Some(url),
                 "{url}"
             );
@@ -228,20 +237,55 @@ mod tests {
     fn users_and_local_pages_keep_their_paths() {
         let none = |_: &str| false;
         assert_eq!(
-            admit("./x.pwb", Origin::User, none).as_deref(),
+            admit("./x.pwb", Origin::User, false, none).as_deref(),
             Some("file.pwb/./x.pwb")
         );
         assert_eq!(
-            admit("file.pwb/x.pwb", Origin::LocalPage, none).as_deref(),
+            admit("file.pwb/x.pwb", Origin::LocalPage, false, none).as_deref(),
             Some("file.pwb/x.pwb")
         );
-        assert_eq!(admit(r"\\h\s\x.pwb", Origin::LocalPage, none), None);
-        assert_eq!(admit("file:////h/s", Origin::LocalPage, none), None);
-        assert_eq!(admit("./x", Origin::ListPage, none), None);
+        assert_eq!(admit(r"\\h\s\x.pwb", Origin::LocalPage, false, none), None);
+        assert_eq!(admit("file:////h/s", Origin::LocalPage, false, none), None);
+        assert_eq!(admit("./x", Origin::ListPage, false, none), None);
         // `Cargo.toml` exists but is not a `.pwb`; it stays as written.
         assert_eq!(
-            admit("Cargo.toml", Origin::User, none).as_deref(),
+            admit("Cargo.toml", Origin::User, false, none).as_deref(),
             Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn private_mode_refuses_network_and_device_paths_even_for_the_user() {
+        let none = |_: &str| false;
+        for url in [
+            r"\\h\s\x.pwb",
+            "//h/s/x.pwb",
+            r"\\?\UNC\h\s\x.pwb",
+            r"\\?\C:\x.pwb",
+            r"\\.\pipe\x",
+            r"\??\UNC\h\s",
+            "file:////h/s/x.pwb",
+            "file.pwb/\\\\h\\\\s",
+            "C:x",
+        ] {
+            assert_eq!(admit(url, Origin::User, true, none), None, "{url}");
+        }
+        for url in [
+            "./x.pwb",
+            r"C:\dir\x.pwb",
+            "C:/dir/x.pwb",
+            "/tmp/x.pwb",
+            "file.pwb/local/x.pwb",
+        ] {
+            assert!(
+                admit(url, Origin::User, true, none).is_some(),
+                "{url} must stay open in private mode"
+            );
+        }
+        // Outside private mode a user-typed UNC path still opens (by design).
+        assert_eq!(
+            admit(r"\\h\s\x.pwb", Origin::User, false, none).as_deref(),
+            Some(r"file.pwb/\\h\s\x.pwb")
         );
     }
 
@@ -250,14 +294,14 @@ mod tests {
         // Tests run in the crate directory.
         let none = |_: &str| false;
         assert_eq!(
-            admit("src/lib.rs", Origin::User, none).as_deref(),
+            admit("src/lib.rs", Origin::User, false, none).as_deref(),
             Some("file.pwb/src/lib.rs")
         );
         for url in ["src/nope.bin", "search.plain?q=src/lib.rs"] {
-            assert_eq!(admit(url, Origin::User, none).as_deref(), Some(url));
+            assert_eq!(admit(url, Origin::User, false, none).as_deref(), Some(url));
         }
         assert_eq!(
-            admit("src/lib.rs", Origin::RemotePage, none).as_deref(),
+            admit("src/lib.rs", Origin::RemotePage, false, none).as_deref(),
             Some("src/lib.rs")
         );
     }

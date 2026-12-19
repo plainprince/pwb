@@ -713,13 +713,23 @@ async fn main() {
         }
     }
 
-    // The command line is the user: a path becomes `file.pwb/<path>`.
+    // The command line is the user: a path becomes `file.pwb/<path>`. In
+    // private mode a UNC or device path is refused: the OS would open it
+    // outside the proxy.
     let target = {
         let registry = registry.lock().unwrap();
-        local_path::admit(&target, local_path::Origin::User, |name| {
-            registry.resolve(name).is_some()
-        })
-        .unwrap_or(target.clone())
+        match local_path::admit(
+            &target,
+            local_path::Origin::User,
+            privacy == PrivacyMode::Gateway,
+            |name| registry.resolve(name).is_some(),
+        ) {
+            Some(admitted) => admitted,
+            None => {
+                eprintln!("Error: private mode does not open network or device paths: {target}");
+                std::process::exit(1);
+            }
+        }
     };
 
     // Build the browser app for the initial target, then run the winit event

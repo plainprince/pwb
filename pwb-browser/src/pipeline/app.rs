@@ -337,15 +337,26 @@ impl BrowserApp {
 
     /// Apply [`local_path::admit`] for `origin`; a refusal shows an error page.
     fn admit_url(&mut self, url: &str, origin: Origin) -> Option<String> {
+        let private = self.privacy == PrivacyMode::Gateway;
         let admitted = {
             let registry = self.registry.lock().unwrap();
-            local_path::admit(url, origin, |name| registry.resolve(name).is_some())
+            local_path::admit(url, origin, private, |name| {
+                registry.resolve(name).is_some()
+            })
         };
         if admitted.is_none() {
-            self.show_error_page(
-                "local file blocked",
-                "This page cannot open files on your computer. Type the path into the address bar yourself.",
-            );
+            let (title, message) = if private && origin == Origin::User {
+                (
+                    "local file blocked",
+                    "Private mode does not open network or device paths, because the OS would bypass the proxy. Use an ordinary drive path, or a URL.",
+                )
+            } else {
+                (
+                    "local file blocked",
+                    "This page cannot open files on your computer. Type the path into the address bar yourself.",
+                )
+            };
+            self.show_error_page(title, message);
         }
         admitted
     }
@@ -914,9 +925,12 @@ impl BrowserApp {
         // `/x` and `plain://./x` all become `file.pwb/…`.
         let admitted = {
             let registry = self.registry.lock().unwrap();
-            local_path::admit(url, self.page_origin, |name| {
-                registry.resolve(name).is_some()
-            })
+            local_path::admit(
+                url,
+                self.page_origin,
+                self.privacy == PrivacyMode::Gateway,
+                |name| registry.resolve(name).is_some(),
+            )
         };
         if scripted && admitted.is_some_and(|url| crate::downloads::is_download_target(&url)) {
             self.show_error_page(
