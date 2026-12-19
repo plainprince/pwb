@@ -24,8 +24,9 @@ use crate::render::{
     hit_test_layout_box_scrolled, render_dom_into_pixmap, SelectionPoint, TextSelection,
 };
 use crate::resolver::{
-    content_id_of, is_blog_target, is_chat_target, is_register_target, is_system_target,
-    pwb_name_of, register_claim_of, resolve_address_with_context, room_of, search_query_of,
+    content_id_of, is_blog_target, is_builtin_address, is_chat_target, is_register_target,
+    is_system_target, pwb_name_of, register_claim_of, resolve_address_with_context, room_of,
+    search_query_of,
 };
 use crate::shell::{self, ChromeAction, Shell};
 use crate::shortcuts::{self, Command};
@@ -355,6 +356,24 @@ impl BrowserApp {
         admitted
     }
 
+    /// Some addresses act by being opened: `register.plain?claim=` spends
+    /// credits and `settings.plain?theme=` changes the theme. Only the user
+    /// and the browser's own pages may open those; a refusal shows an error
+    /// page.
+    fn admit_effects(&mut self, url: &str, origin: Origin) -> bool {
+        let claims = is_register_target(url) && register_claim_of(url).is_some();
+        let rethemes =
+            url.starts_with("settings.plain?") && shell::settings_theme_of(url).is_some();
+        if origin == Origin::User || origin.is_browser_page() || !(claims || rethemes) {
+            return true;
+        }
+        self.show_error_page(
+            "action blocked",
+            "This page cannot spend your credits or change your settings. Type the address into the address bar yourself.",
+        );
+        false
+    }
+
     /// Lazily open the system clipboard and keep it for the process lifetime.
     fn clipboard(&mut self) -> Option<&mut Clipboard> {
         if self.clipboard.is_none() {
@@ -538,7 +557,10 @@ impl BrowserApp {
             Action::Inspect => self.open_inspector(),
             Action::OpenLinkNewTab => {
                 let origin = self.page_origin;
-                if let Some(href) = link.and_then(|href| self.admit_url(&href, origin)) {
+                if let Some(href) = link
+                    .and_then(|href| self.admit_url(&href, origin))
+                    .filter(|href| self.admit_effects(href, origin))
+                {
                     self.shell.new_tab(&href);
                     self.reveal_active_tab();
                     self.refresh_chrome();
@@ -601,6 +623,7 @@ impl BrowserApp {
                 self.show_error_page("cannot open page", &error);
                 return true;
             }
+            self.set_page_origin(Origin::BuiltinPage);
             println!("[Browser] Navigated to {}", url);
             return true;
         }
@@ -667,6 +690,8 @@ impl BrowserApp {
         }
         if url.trim_start_matches("plain://").starts_with("file.pwb/") {
             self.set_page_origin(Origin::LocalPage);
+        } else if is_builtin_address(url) {
+            self.set_page_origin(Origin::BuiltinPage);
         }
         println!("[Browser] Navigated to {}", url);
         true
@@ -678,6 +703,8 @@ impl BrowserApp {
     pub fn set_initial_url(&mut self, url: &str) {
         if url.starts_with("file.pwb/") {
             self.set_page_origin(Origin::LocalPage);
+        } else if is_builtin_address(url) {
+            self.set_page_origin(Origin::BuiltinPage);
         }
         if self.shell.tabs.is_empty() {
             self.shell.new_tab(url);
@@ -793,6 +820,9 @@ impl BrowserApp {
         let Some(canonical) = self.admit_url(&canonical, origin) else {
             return;
         };
+        if !self.admit_effects(&canonical, origin) {
+            return;
+        }
         // A link to an image, PDF, or any file PlainWeb cannot render is a
         // download, not a navigation: save it and stay on the current page so
         // the download does not land in back/forward history.
@@ -845,6 +875,8 @@ impl BrowserApp {
             );
             if let Err(error) = self.install_bundle(&bytes) {
                 self.show_error_page("cannot open settings", &error);
+            } else {
+                self.set_page_origin(Origin::BuiltinPage);
             }
             return;
         }
@@ -897,7 +929,122 @@ impl BrowserApp {
             );
             return;
         }
+        // Opening a room or the feed announces the user's identity to the
+        // network, so another page's script cannot do it. A click can.
+        if scripted
+            && !self.page_origin.is_browser_page()
+            && (room_of(url).is_some() || is_blog_target(url))
+        {
+            self.show_error_page(
+                "joining needs a click",
+                "A page script cannot join a room or the feed for you. Click a link or open it from the address bar yourself.",
+            );
+            return;
+        }
         self.go_from(url, self.page_origin);
+    }
+
+    /// Perform what the page asked for through `__pwb_connect`,
+    /// `__pwb_chat_send`, `__pwb_room_send` and `__pwb_blog_post`. Returns
+    /// whether a chat, room, or blog action was taken.
+    ///
+    /// SECURITY: these dial and publish under the user's identity with no
+    /// further confirmation, so only the browser's own pages get them.
+    pub(super) fn run_page_actions(&mut self) -> (bool, bool, bool) {
+        if !self.page_origin.is_browser_page() {
+            let page = &self.dom_handle_render;
+            let dropped = [
+                page.pending_connect.borrow_mut().take().is_some(),
+                page.pending_chat.borrow_mut().take().is_some(),
+                page.pending_room.borrow_mut().take().is_some(),
+                page.pending_blog.borrow_mut().take().is_some(),
+            ];
+            if dropped.contains(&true) {
+                eprintln!("[Browser] Blocked a page that tried to act as you");
+            }
+            return (false, false, false);
+        }
+
+        // `nodes.plain` connect card action: dial the peer and render the
+        // outcome. The dial probes with Ping/Pong before reporting success.
+        let pending_connect = self.dom_handle_render.pending_connect.borrow_mut().take();
+        if let Some(link) = pending_connect {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.pending_page = Some(rx);
+            let domain = Arc::clone(&self.domain);
+            self.runtime.spawn(async move {
+                let bytes = match domain.dial_link(&link).await {
+                    Ok(peer) => render_message_bundle(
+                        "peer connected",
+                        &format!(
+                            "Connected to {} at {} after a Ping/Pong probe.",
+                            peer.public_key, peer.address
+                        ),
+                    )
+                    .serialize(),
+                    Err(e) => render_message_bundle("connect failed", &e).serialize(),
+                };
+                let _ = tx.send(("nodes.plain".to_string(), bytes));
+            });
+        }
+
+        // `chat.plain` composer action: hand the message to the chat
+        // service, which seals it with the networking layer's E2EE flag and
+        // records the outbound echo (or the failure). Then re-render the page
+        // when the chat state changed — a send, a failure, or an inbound
+        // message delivered while the page is on screen.
+        let pending_chat = self.dom_handle_render.pending_chat.borrow_mut().take();
+        let chat_refresh = pending_chat.is_some();
+        if let Some((peer_hex, text)) = pending_chat {
+            let parsed = hex::decode(peer_hex.trim()).ok().and_then(|bytes| {
+                (bytes.len() == 32).then(|| {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    pwb_core::crypto::PublicKey(key)
+                })
+            });
+            match parsed {
+                Some(peer) => {
+                    // Chat follows the browser's privacy mode: onion mode
+                    // routes through a circuit when one can be built (and
+                    // records a visible note when it falls back), --direct
+                    // stays on the direct transport.
+                    let route = if self.privacy == PrivacyMode::Onion {
+                        ChatRoute::Auto
+                    } else {
+                        ChatRoute::Direct
+                    };
+                    if let Err(error) = self.chat.send_via(&peer, &text, route) {
+                        println!("[Chat] send failed: {error}");
+                    }
+                }
+                None => {
+                    println!("[Chat] ignoring send with a malformed peer key");
+                }
+            }
+        }
+
+        // `chat.plain?room=` composer action: sign the line as this identity
+        // and flood it to every peer, which relays it on.
+        let pending_room = self.dom_handle_render.pending_room.borrow_mut().take();
+        let room_refresh = pending_room.is_some();
+        if let Some((room, text)) = pending_room {
+            if let Err(error) = self.room.post(&room, &text) {
+                println!("[Room] post failed: {error}");
+            }
+        }
+
+        // `blog.plain` composer action: sign the entry as this identity and
+        // flood it to every peer, which relays it on.
+        let pending_blog = self.dom_handle_render.pending_blog.borrow_mut().take();
+        let blog_refresh = pending_blog.is_some();
+        if let Some((title, text)) = pending_blog {
+            if let Err(error) = self.blog.post(&title, &text) {
+                println!("[Blog] post failed: {error}");
+            }
+        }
+
+        (chat_refresh, room_refresh, blog_refresh)
     }
 
     /// Execute a chrome button click. Returns `false` for actions this shell
@@ -1699,93 +1846,16 @@ impl ApplicationHandler for BrowserApp {
             }
         }
 
-        // `nodes.plain` connect card action: dial the peer and render the
-        // outcome. The dial probes with Ping/Pong before reporting success.
-        let pending_connect = self.dom_handle_render.pending_connect.borrow_mut().take();
-        if let Some(link) = pending_connect {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.pending_page = Some(rx);
-            let domain = Arc::clone(&self.domain);
-            self.runtime.spawn(async move {
-                let bytes = match domain.dial_link(&link).await {
-                    Ok(peer) => render_message_bundle(
-                        "peer connected",
-                        &format!(
-                            "Connected to {} at {} after a Ping/Pong probe.",
-                            peer.public_key, peer.address
-                        ),
-                    )
-                    .serialize(),
-                    Err(e) => render_message_bundle("connect failed", &e).serialize(),
-                };
-                let _ = tx.send(("nodes.plain".to_string(), bytes));
-            });
-        }
-
-        // `chat.plain` composer action: hand the message to the chat
-        // service, which seals it with the networking layer's E2EE flag and
-        // records the outbound echo (or the failure). Then re-render the page
-        // when the chat state changed — a send, a failure, or an inbound
-        // message delivered while the page is on screen.
-        let pending_chat = self.dom_handle_render.pending_chat.borrow_mut().take();
-        let mut chat_refresh = pending_chat.is_some();
-        if let Some((peer_hex, text)) = pending_chat {
-            let parsed = hex::decode(peer_hex.trim()).ok().and_then(|bytes| {
-                (bytes.len() == 32).then(|| {
-                    let mut key = [0u8; 32];
-                    key.copy_from_slice(&bytes);
-                    pwb_core::crypto::PublicKey(key)
-                })
-            });
-            match parsed {
-                Some(peer) => {
-                    // Chat follows the browser's privacy mode: onion mode
-                    // routes through a circuit when one can be built (and
-                    // records a visible note when it falls back), --direct
-                    // stays on the direct transport.
-                    let route = if self.privacy == PrivacyMode::Onion {
-                        ChatRoute::Auto
-                    } else {
-                        ChatRoute::Direct
-                    };
-                    if let Err(error) = self.chat.send_via(&peer, &text, route) {
-                        println!("[Chat] send failed: {error}");
-                    }
-                }
-                None => {
-                    println!("[Chat] ignoring send with a malformed peer key");
-                }
-            }
-        }
+        let (mut chat_refresh, mut room_refresh, mut blog_refresh) = self.run_page_actions();
         let chat_version = self.chat.version();
         if chat_version != self.last_chat_version {
             self.last_chat_version = chat_version;
             chat_refresh = true;
         }
-
-        // `chat.plain?room=` composer action: sign the line as this identity
-        // and flood it to every peer, which relays it on.
-        let pending_room = self.dom_handle_render.pending_room.borrow_mut().take();
-        let mut room_refresh = pending_room.is_some();
-        if let Some((room, text)) = pending_room {
-            if let Err(error) = self.room.post(&room, &text) {
-                println!("[Room] post failed: {error}");
-            }
-        }
         let room_version = self.room.version();
         if room_version != self.last_room_version {
             self.last_room_version = room_version;
             room_refresh = true;
-        }
-
-        // `blog.plain` composer action: sign the entry as this identity and
-        // flood it to every peer, which relays it on.
-        let pending_blog = self.dom_handle_render.pending_blog.borrow_mut().take();
-        let mut blog_refresh = pending_blog.is_some();
-        if let Some((title, text)) = pending_blog {
-            if let Err(error) = self.blog.post(&title, &text) {
-                println!("[Blog] post failed: {error}");
-            }
         }
         let blog_version = self.blog.version();
         if blog_version != self.last_blog_version {

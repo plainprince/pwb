@@ -1014,3 +1014,196 @@ fn settings_url_applies_only_listed_themes() {
     h.app.go("settings.plain?theme=default-light");
     assert_eq!(h.app.shell.theme, "default-light");
 }
+
+/// Put a page running `script` where a network fetch would leave it and open it.
+fn open_network_page(h: &mut Harness, script: &str) -> String {
+    let mut bundle = Bundle::deserialize(&page_bytes()).unwrap();
+    bundle.title = "evil".to_string();
+    bundle.script_payload = Some(script.as_bytes().to_vec());
+    let cid = h.app.host.store(bundle.serialize()).unwrap();
+    let url = format!("content.pwb/{}", cid.to_hex());
+    h.app.go(&url);
+    assert_eq!(title(h), "evil");
+    url
+}
+
+const PEER: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+fn every_action() -> String {
+    format!(
+        "__pwb_connect('plain://nodes.plain?connect=127.0.0.1:9/{PEER}');
+         __pwb_chat_send('{PEER}', 'hi');
+         __pwb_room_send('lobby', 'hi');
+         __pwb_blog_post('title', 'text');"
+    )
+}
+
+fn activity(h: &Harness) -> (u64, u64, u64, bool) {
+    (
+        h.app.chat.version(),
+        h.app.room.version(),
+        h.app.blog.version(),
+        h.app.pending_page.is_some(),
+    )
+}
+
+/// Run the handler the page registered for `event` on the element `id`, the
+/// way a click or Enter does.
+fn fire(h: &Harness, id: &str, event: &str) {
+    let node = {
+        let mut root = h.app.dom_handle_render.dom.borrow().root.clone();
+        super::dom::find_node_by_id(&mut root, id)
+            .unwrap_or_else(|| panic!("no #{id}"))
+            .id
+    };
+    let handlers = h
+        .app
+        .dom_handle_render
+        .event_registry
+        .get_handlers(node, event);
+    assert!(!handlers.is_empty(), "#{id} has no {event} handler");
+    for handler in handlers {
+        crate::js_runtime::execute_event_handler(&h.app.dom_handle_render, node, &handler).unwrap();
+    }
+}
+
+fn set_value(h: &Harness, id: &str, value: &str) {
+    crate::js_runtime::execute_script(
+        &h.app.dom_handle_render,
+        &format!("__pwb_setValue('#{id}', '{value}');"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn network_pages_cannot_act_as_the_user() {
+    let mut h = harness();
+    open_network_page(&mut h, &every_action());
+    let before = activity(&h);
+    h.app.run_page_actions();
+    assert_eq!(activity(&h), before);
+}
+
+#[test]
+fn saved_local_pages_cannot_act_as_the_user() {
+    let mut h = harness();
+    let (dir, path, _) = local_fixture("actions");
+    let mut bundle = Bundle::deserialize(&page_bytes()).unwrap();
+    bundle.script_payload = Some(every_action().into_bytes());
+    std::fs::write(&path, bundle.serialize()).unwrap();
+    h.app.go(&path);
+    let before = activity(&h);
+    h.app.run_page_actions();
+    assert_eq!(activity(&h), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builtin_pages_still_send_and_post() {
+    let mut h = harness();
+
+    h.app.go(&format!("chat.plain?peer={PEER}"));
+    for (element, event) in [("chat-send", "click"), ("chat-input", "enter")] {
+        let before = h.app.chat.version();
+        set_value(&h, "chat-input", "hello");
+        fire(&h, element, event);
+        assert!(h.app.run_page_actions().0);
+        assert_ne!(h.app.chat.version(), before, "chat {event}");
+    }
+
+    h.app.go("chat.plain?room=lobby");
+    for (element, event) in [("chat-send", "click"), ("chat-input", "enter")] {
+        let before = h.app.room.version();
+        set_value(&h, "chat-input", "hello");
+        fire(&h, element, event);
+        assert!(h.app.run_page_actions().1);
+        assert_ne!(h.app.room.version(), before, "room {event}");
+    }
+
+    h.app.go("blog.plain");
+    let before = h.app.blog.version();
+    set_value(&h, "blog-title-input", "headline");
+    set_value(&h, "blog-text-input", "entry");
+    fire(&h, "blog-post", "click");
+    assert!(h.app.run_page_actions().2);
+    assert_ne!(h.app.blog.version(), before);
+
+    h.app
+        .go(&format!("plain://nodes.plain?connect=127.0.0.1:9/{PEER}"));
+    fire(&h, "connect-btn", "click");
+    h.app.run_page_actions();
+    assert!(h.app.pending_page.is_some(), "the dial started");
+}
+
+#[test]
+fn a_builtin_page_opened_at_startup_may_act() {
+    let mut h = harness();
+    let url = format!("chat.plain?peer={PEER}");
+    h.app.navigate_to(&url);
+    // `main` installs the first page and then announces its address.
+    let bytes = h.app.current_bundle.clone();
+    h.app.install_bundle(&bytes).unwrap();
+    h.app.set_initial_url(&url);
+    set_value(&h, "chat-input", "hello");
+    fire(&h, "chat-send", "click");
+    assert!(h.app.run_page_actions().0);
+}
+
+#[test]
+fn network_pages_cannot_claim_retheme_or_join() {
+    let mut h = harness();
+    let claim = format!(
+        "register.plain?claim=evil.non&cid={}",
+        ContentId([5; 32]).to_hex()
+    );
+    let theme = h.app.shell.theme.clone();
+    let page = open_network_page(&mut h, "");
+
+    // A link click or "open in new tab" must not reach the claim.
+    for url in [claim.as_str(), "settings.plain?theme=default-light"] {
+        h.app.handle_pending_navigation(url, false);
+        assert_eq!(h.app.shell.current_url(), page, "{url}");
+        assert_eq!(h.app.shell.theme, theme, "{url}");
+        h.app.go(&page);
+        let tabs = h.app.shell.tabs.len();
+        h.app.menu_link = Some(url.to_string());
+        h.app
+            .apply_menu_action(crate::context_menu::Action::OpenLinkNewTab);
+        assert_eq!(h.app.shell.tabs.len(), tabs, "{url}");
+        assert_eq!(h.app.shell.theme, theme, "{url}");
+        h.app.go(&page);
+    }
+
+    // A script cannot join a room or subscribe to the feed.
+    h.app
+        .handle_pending_navigation("chat.plain?room=lobby", true);
+    assert!(!h.app.room.is_subscribed("lobby"));
+    h.app.go(&page);
+    h.app.handle_pending_navigation("blog.plain", true);
+    assert!(!h.app.blog.is_subscribed());
+
+    // The user's click on a link still opens both.
+    h.app.go(&page);
+    h.app
+        .handle_pending_navigation("chat.plain?room=lobby", false);
+    assert!(h.app.room.is_subscribed("lobby"));
+    h.app.go(&page);
+    h.app.handle_pending_navigation("blog.plain", false);
+    assert!(h.app.blog.is_subscribed());
+}
+
+#[test]
+fn users_and_builtin_pages_still_retheme_and_claim() {
+    let mut h = harness();
+    h.app.go("settings.plain");
+    h.app
+        .handle_pending_navigation("settings.plain?theme=default-light", false);
+    assert_eq!(h.app.shell.theme, "default-light");
+
+    let claim = format!(
+        "register.plain?claim=mine.non&cid={}",
+        ContentId([6; 32]).to_hex()
+    );
+    h.app.go(&claim);
+    assert_eq!(h.app.shell.current_url(), claim);
+}

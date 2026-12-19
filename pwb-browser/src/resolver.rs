@@ -52,6 +52,14 @@ pub fn is_system_target(target: &str) -> bool {
     SystemUrl::parse(target).is_some()
 }
 
+/// Whether [`resolve_address_with_context`] answers `target` with a page the
+/// browser builds itself. Shipped and system pages are matched first there, so
+/// no registered or downloaded content can take these addresses.
+pub fn is_builtin_address(target: &str) -> bool {
+    let clean = target.trim().trim_start_matches("plain://");
+    crate::builtin_sites::is_builtin_site(clean) || SystemUrl::parse(clean).is_some()
+}
+
 /// Whether `target` addresses `register.plain` (the live domain-claim console).
 pub fn is_register_target(target: &str) -> bool {
     SystemUrl::parse(target)

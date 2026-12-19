@@ -5,6 +5,10 @@
 //! on Windows, SMB) access. Only the user (command line, address bar) and
 //! pages loaded from a local file may name paths.
 //!
+//! The same origin decides who may act as the user (see
+//! [`Origin::is_browser_page`]): it records where the page's bytes came from,
+//! never anything the page says about itself.
+//!
 //! An admitted path is always rewritten to `file.pwb/<path>`, so history
 //! entries are unambiguous and nothing else ever falls back to the disk.
 
@@ -22,8 +26,19 @@ pub enum Origin {
     /// The browser's bookmarks/history list, whose entries were admitted
     /// before they were recorded.
     ListPage,
-    /// Anything else: pages from the network and generated pages.
+    /// A page the browser built itself: the `*.plain` system pages and the
+    /// shipped `webpages/`. It has no more file access than a remote page.
+    BuiltinPage,
+    /// Anything else: pages from the network and generated status pages.
     RemotePage,
+}
+
+impl Origin {
+    /// Whether the page is the browser's own, and so may dial peers, post as
+    /// the user, spend credits, and change settings.
+    pub fn is_browser_page(self) -> bool {
+        matches!(self, Origin::BuiltinPage | Origin::ListPage)
+    }
 }
 
 thread_local! {
@@ -122,7 +137,7 @@ pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) ->
             Origin::User => true,
             Origin::LocalPage => is_safe_local_path(path),
             Origin::ListPage => explicit.is_some(),
-            Origin::RemotePage => false,
+            Origin::BuiltinPage | Origin::RemotePage => false,
         };
         return allowed.then(|| format!("file.pwb/{path}"));
     }
@@ -130,7 +145,7 @@ pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) ->
     let may_open = match origin {
         Origin::User => true,
         Origin::LocalPage => is_safe_local_path(clean),
-        Origin::ListPage | Origin::RemotePage => false,
+        Origin::ListPage | Origin::BuiltinPage | Origin::RemotePage => false,
     };
     if may_open
         && is_pwb_file_name(clean)
