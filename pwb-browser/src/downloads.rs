@@ -243,6 +243,9 @@ pub fn asset_from_src(src: &str) -> Option<Download> {
         .strip_prefix("file://")
         .or_else(|| src.strip_prefix("file.pwb/"))
         .unwrap_or(src);
+    if !crate::local_path::is_safe_local_path(path) {
+        return None;
+    }
     let path = Path::new(path);
     if !path.is_file() {
         return None;
@@ -535,5 +538,16 @@ mod tests {
             saved.assets[0].parent().unwrap().file_name().unwrap(),
             "my-site_files"
         );
+    }
+    #[test]
+    fn assets_are_not_read_through_unsafe_path_forms() {
+        // Drive-relative paths name a real file here (the package manifest on
+        // Windows, a file of that literal name elsewhere), so only the check
+        // keeps it from being read. No network path is involved.
+        if cfg!(windows) {
+            let drive = &env!("CARGO_MANIFEST_DIR")[..2];
+            assert!(asset_from_src(&format!("{drive}Cargo.toml")).is_none());
+        }
+        assert!(asset_from_src("Cargo.toml").is_some());
     }
 }

@@ -16,6 +16,7 @@ use crate::layout::{
     build_layout_tree, caret_index_at_x, find_box_by_id, hit_test_resize_handle,
     hit_test_text_char_scrolled, resolve_unit, ResizeEdge,
 };
+use crate::local_path::{self, Origin};
 use crate::pipeline::{apply_scroll_to_bottom, tree_row_target_node};
 use crate::render::{
     draw_hover_highlight_scrolled, draw_input_selection, draw_selected_highlight_scrolled,
@@ -24,7 +25,7 @@ use crate::render::{
 };
 use crate::resolver::{
     content_id_of, is_blog_target, is_chat_target, is_register_target, is_system_target,
-    pwb_name_of, register_claim_of, resolve_url_or_file_with_context, room_of, search_query_of,
+    pwb_name_of, register_claim_of, resolve_address_with_context, room_of, search_query_of,
 };
 use crate::shell::{self, ChromeAction, Shell};
 use crate::shortcuts::{self, Command};
@@ -171,6 +172,10 @@ pub struct BrowserApp {
     /// How many entries of `dom_handle_render.page_errors` the error banner
     /// already shows, so a check only rebuilds it when a new failure lands.
     pub(super) shown_page_errors: usize,
+    /// Who the page on screen speaks for when it names a path.
+    pub(super) page_origin: Origin,
+    /// Address-bar text as last edited by the user (not by a script).
+    pub(super) typed_address: Option<String>,
     /// Developer mode (`--debug`). Off by default: page failures still go to
     /// stderr and the devtools console, but only debug mode draws the banner
     /// under the chrome bar.
@@ -293,6 +298,61 @@ impl BrowserApp {
         }
         drop(dom);
         *self.dom_handle_render.focused_input.borrow_mut() = Some((node_id, caret));
+        if self.is_chrome_address(node_id) {
+            self.typed_address = Some(self.input_value(node_id));
+        }
+    }
+
+    /// Whether `node_id` is the browser's own address input, not a page element
+    /// borrowing its id.
+    fn is_chrome_address(&self, node_id: usize) -> bool {
+        let dom = self.dom_handle_render.dom.borrow();
+        dom.root
+            .children
+            .iter()
+            .rev()
+            .find(|child| child.attributes.get("id").map(String::as_str) == Some("__pwb_chrome"))
+            .and_then(shell::address_node_id)
+            == Some(node_id)
+    }
+
+    /// Enter in the address bar. Only text the user edited carries the user's
+    /// authority: a script can rewrite the field or imitate it.
+    pub(super) fn submit_address(&mut self, node_id: usize) {
+        let value = self.input_value(node_id);
+        if value.trim().is_empty() {
+            return;
+        }
+        let origin = if !self.is_chrome_address(node_id) {
+            self.page_origin
+        } else if self.typed_address.as_deref() == Some(value.as_str()) {
+            Origin::User
+        } else if value == self.shell.current_url() {
+            Origin::ListPage
+        } else {
+            self.page_origin
+        };
+        self.go_from(&value, origin);
+    }
+
+    fn set_page_origin(&mut self, origin: Origin) {
+        self.page_origin = origin;
+        local_path::set_page_local_files(origin == Origin::LocalPage);
+    }
+
+    /// Apply [`local_path::admit`] for `origin`; a refusal shows an error page.
+    fn admit_url(&mut self, url: &str, origin: Origin) -> Option<String> {
+        let admitted = {
+            let registry = self.registry.lock().unwrap();
+            local_path::admit(url, origin, |name| registry.resolve(name).is_some())
+        };
+        if admitted.is_none() {
+            self.show_error_page(
+                "local file blocked",
+                "This page cannot open files on your computer. Type the path into the address bar yourself.",
+            );
+        }
+        admitted
     }
 
     /// Lazily open the system clipboard and keep it for the process lifetime.
@@ -460,7 +520,7 @@ impl BrowserApp {
 
     /// Perform a context-menu action. Native menus record the choice while
     /// their nested event loop runs; the event loop applies it afterwards.
-    fn apply_menu_action(&mut self, action: Action) {
+    pub(super) fn apply_menu_action(&mut self, action: Action) {
         let link = self.menu_link.clone();
         match action {
             Action::Copy => {
@@ -477,7 +537,8 @@ impl BrowserApp {
             }
             Action::Inspect => self.open_inspector(),
             Action::OpenLinkNewTab => {
-                if let Some(href) = link {
+                let origin = self.page_origin;
+                if let Some(href) = link.and_then(|href| self.admit_url(&href, origin)) {
                     self.shell.new_tab(&href);
                     self.reveal_active_tab();
                     self.refresh_chrome();
@@ -571,7 +632,7 @@ impl BrowserApp {
                 public_addr: self.domain.public_addr(),
                 peers: peers.clone(),
             };
-            match resolve_url_or_file_with_context(
+            match resolve_address_with_context(
                 url,
                 &self.search,
                 &self.host,
@@ -604,6 +665,9 @@ impl BrowserApp {
             self.show_error_page("cannot open page", &error);
             return true;
         }
+        if url.trim_start_matches("plain://").starts_with("file.pwb/") {
+            self.set_page_origin(Origin::LocalPage);
+        }
         println!("[Browser] Navigated to {}", url);
         true
     }
@@ -612,6 +676,9 @@ impl BrowserApp {
     /// shell around the already-resolved page. Called once by `main` after the
     /// app is built (the initial bundle is resolved before the window exists).
     pub fn set_initial_url(&mut self, url: &str) {
+        if url.starts_with("file.pwb/") {
+            self.set_page_origin(Origin::LocalPage);
+        }
         if self.shell.tabs.is_empty() {
             self.shell.new_tab(url);
         } else {
@@ -705,17 +772,26 @@ impl BrowserApp {
 
     /// Navigate to `url` and commit it to the active tab's history.
     pub(super) fn go(&mut self, url: &str) {
+        self.go_from(url, Origin::User);
+    }
+
+    /// [`Self::go`] on behalf of `origin`, which limits access to local paths.
+    fn go_from(&mut self, url: &str, origin: Origin) {
         let url = url.trim();
         if url.is_empty() {
             return;
         }
         // A bare word (or words) is a search, like a browser omnibox; a
         // dotted name, URI scheme, or path is treated as an address.
-        let looks_like_address = url.contains('.') || url.contains(':') || url.contains('/');
+        let looks_like_address =
+            url.contains('.') || url.contains(':') || url.contains(['/', '\\']);
         let canonical = if looks_like_address {
             url.to_string()
         } else {
             format!("search.plain?q={}", url)
+        };
+        let Some(canonical) = self.admit_url(&canonical, origin) else {
+            return;
         };
         // A link to an image, PDF, or any file PlainWeb cannot render is a
         // download, not a navigation: save it and stay on the current page so
@@ -742,6 +818,8 @@ impl BrowserApp {
                 let bytes = shell::list_page(&self.shell, &self.theme, kind);
                 if let Err(error) = self.install_bundle(&bytes) {
                     self.show_error_page("cannot open page", &error);
+                } else {
+                    self.set_page_origin(Origin::ListPage);
                 }
                 return;
             }
@@ -751,7 +829,10 @@ impl BrowserApp {
         // `settings.plain?theme=<id>` switches to one.
         if url == "settings.plain" || url.starts_with("settings.plain?") {
             if let Some(id) = shell::settings_theme_of(url) {
-                if id != self.shell.theme {
+                // Only an installed theme: the id comes from a URL.
+                if id != self.shell.theme
+                    && self.theme_store.list().iter().any(|info| info.id == id)
+                {
                     let theme = self.theme_store.load(&id);
                     self.apply_theme(theme);
                 }
@@ -816,7 +897,7 @@ impl BrowserApp {
             );
             return;
         }
-        self.go(url);
+        self.go_from(url, self.page_origin);
     }
 
     /// Execute a chrome button click. Returns `false` for actions this shell
@@ -916,6 +997,10 @@ impl BrowserApp {
             let dom = self.dom_handle_render.dom.borrow();
             (dom.title.clone(), image_sources(&dom.root))
         };
+        let mut assets = assets;
+        if self.page_origin != Origin::LocalPage {
+            assets.retain(|src| src.starts_with("data:"));
+        }
         let url = self.shell.current_url().to_string();
         match crate::downloads::save_page(&url, &title, &self.current_bundle, &assets) {
             Ok(saved) => {
@@ -1328,6 +1413,9 @@ impl BrowserApp {
         // The previous page's failures are gone with its handlers, and so is
         // its banner: a fresh page starts without one.
         self.shown_page_errors = 0;
+        // Untrusted until the caller knows the bytes came from a local file.
+        self.set_page_origin(Origin::RemotePage);
+        self.typed_address = None;
 
         // Keep the exact bytes so `Ctrl/Cmd+S` saves the page as served.
         self.current_bundle = bytes.to_vec();
@@ -1994,11 +2082,8 @@ impl ApplicationHandler for BrowserApp {
                                     .unwrap_or(false)
                             };
                             if is_address {
-                                let value = self.input_value(node_id);
                                 *self.dom_handle_render.focused_input.borrow_mut() = None;
-                                if !value.trim().is_empty() {
-                                    self.go(&value);
-                                }
+                                self.submit_address(node_id);
                                 window.request_redraw();
                                 return;
                             }

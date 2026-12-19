@@ -147,6 +147,8 @@ Rules:
 - A component may load its body from a file:
   `<component name="card" src="card.pml" />`. If that file contains a
   `<component>`, its children are the body; otherwise the file's children are.
+- `src` paths (and CSS `@import`) must be relative and stay inside the site
+  directory; anything else is treated as a missing file.
 - Imports can nest, up to 8 levels. Deeper nesting stops expanding and prints a
   warning.
 - An unknown component name prints a warning and the `<import>` is dropped. A

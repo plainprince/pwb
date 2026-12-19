@@ -76,6 +76,11 @@ fn builtin_page_dir(input: &str) -> Option<std::path::PathBuf> {
     ];
 
     for candidate in &candidates {
+        // A page name is one plain path component. Anything else (separators,
+        // drive or UNC prefixes, `..`) would make `join` leave `webpages/`.
+        if !is_plain_name(candidate) {
+            continue;
+        }
         let rel = Path::new("webpages").join(candidate);
         if rel.is_dir() {
             return Some(rel);
@@ -91,6 +96,17 @@ fn builtin_page_dir(input: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// `[A-Za-z0-9._-]+`, not starting or ending with a dot (which also excludes
+/// `.`, `..` and the trailing-dot aliases Windows strips).
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub fn create_builtin_site(domain: &str) -> Option<Dom> {
     compile_builtin_page(domain)
 }
@@ -102,6 +118,23 @@ pub fn is_builtin_site(domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_lookup_accepts_only_plain_names() {
+        // `../src` exists relative to `webpages/`, so this needs no network
+        // path to show that a lookup can leave the directory.
+        let absolute = env!("CARGO_MANIFEST_DIR");
+        for name in [
+            "../src", "..\\src", absolute, "..", ".", "...plain", ".pwb", "",
+        ] {
+            assert!(!is_builtin_site(name), "{name:?} is not a builtin page");
+        }
+        for name in [r"\\h\s\x.pwb", "//h/s", r"\??\UNC\h\s", "C:x"] {
+            assert!(!is_plain_name(name), "{name:?}");
+        }
+        assert!(is_builtin_site("welcome.plain"));
+        assert!(is_builtin_site("devtools"));
+    }
 
     #[test]
     fn test_compile_builtin_welcome_page() {

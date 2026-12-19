@@ -25,6 +25,12 @@ fn image_cache() -> &'static Mutex<HashMap<String, Option<Arc<Pixmap>>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The file an image source names, if it is one a local page may read.
+fn local_image_path(src: &str) -> Option<&str> {
+    let path = crate::local_path::explicit_file_path(src).unwrap_or(src);
+    crate::local_path::is_safe_local_path(path).then_some(path)
+}
+
 /// Whether an image source is acceptable: local paths and `file://` URLs for
 /// on-disk PNGs, plus `data:image/png;base64,...` for bundles that embed the
 /// bitmap inline. Remote `http(s)` sources are not fetched by the renderer.
@@ -37,11 +43,15 @@ fn decode_image(src: &str) -> Option<Pixmap> {
         let bytes = BASE64.decode(data).ok()?;
         return Pixmap::decode_png(&bytes).ok();
     }
-    let path = src.strip_prefix("file://").unwrap_or(src);
+    let path = local_image_path(src)?;
     Pixmap::load_png(path).ok()
 }
 
 fn load_image(src: &str) -> Option<Arc<Pixmap>> {
+    // Checked before the cache, which is shared between pages.
+    if !src.starts_with("data:") && !crate::local_path::page_local_files() {
+        return None;
+    }
     let mut cache = image_cache().lock().unwrap();
     if let Some(cached) = cache.get(src) {
         return cached.clone();
@@ -356,5 +366,47 @@ pub(super) fn render_input(ctx: &RenderCtx, box_node: &LayoutBox, pixmap: &mut t
             paint.set_color(to_skia_color(text_color));
             pixmap.fill_rect(visible, &paint, Transform::identity(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_pages_load_image_files() {
+        let mut source = Pixmap::new(1, 1).unwrap();
+        source.fill(SkiaColor::from_rgba8(1, 2, 3, 255));
+        let png = source.encode_png().unwrap();
+        let path = std::env::temp_dir().join(format!("pwb-img-origin-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let src = path.to_string_lossy().into_owned();
+        let data = format!("data:image/png;base64,{}", BASE64.encode(&png));
+
+        crate::local_path::set_page_local_files(false);
+        assert!(load_image(&src).is_none(), "network page read a file");
+        assert!(load_image(&data).is_some());
+        crate::local_path::set_page_local_files(true);
+        assert!(load_image(&src).is_some(), "local page keeps local images");
+        crate::local_path::set_page_local_files(false);
+        assert!(
+            load_image(&src).is_none(),
+            "cache must not leak across pages"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_forms_are_never_image_paths() {
+        for src in [
+            r"\\h\s\x.png",
+            "//h/s/x.png",
+            "file:////h/s/x.png",
+            r"\??\UNC\h\s",
+            "C:x.png",
+        ] {
+            assert_eq!(local_image_path(src), None, "{src}");
+        }
+        assert_eq!(local_image_path("file://img/x.png"), Some("img/x.png"));
     }
 }

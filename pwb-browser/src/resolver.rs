@@ -175,8 +175,44 @@ pub fn resolve_url_or_file_with_peers(
 /// (transcripts plus the last send error); `room` feeds
 /// `chat.plain?room=<name>` (the public room transcript and roster); `blog`
 /// feeds `blog.plain` (the global feed and its readers).
+///
+/// Falls back to reading `target` as a file path, so only pass a target the
+/// user supplied. Page-driven navigation uses [`resolve_address_with_context`].
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_url_or_file_with_context(
+    target: &str,
+    search: &SearchEngine,
+    host: &ArtifactHost,
+    registry: &DomainRegistry,
+    identity: &IdentityManager,
+    balance: u64,
+    peers: &[(pwb_core::crypto::PublicKey, std::net::SocketAddr)],
+    network: NetworkSnapshot,
+    chat: ChatSnapshot,
+    room: RoomSnapshot,
+    blog: BlogSnapshot,
+) -> Result<Vec<u8>, ResolverError> {
+    let resolved = resolve_address_with_context(
+        target, search, host, registry, identity, balance, peers, network, chat, room, blog,
+    );
+    match resolved {
+        // Local artifact file path (e.g. `path/to/site.pwb`).
+        Err(ResolverError::DomainNotFound(_))
+            if !target
+                .trim()
+                .trim_start_matches("plain://")
+                .starts_with("content.pwb/") =>
+        {
+            Ok(fs::read(target)?)
+        }
+        other => other,
+    }
+}
+
+/// [`resolve_url_or_file_with_context`] without the bare-path fallback: the
+/// filesystem is read only for an explicit `file.pwb/<path>`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_address_with_context(
     target: &str,
     search: &SearchEngine,
     host: &ArtifactHost,
@@ -277,9 +313,9 @@ pub fn resolve_url_or_file_with_context(
         }
     }
 
-    // 5. Fallback to local artifact file path (e.g. `path/to/site.pwb`)
-    let bytes = fs::read(target)?;
-    Ok(bytes)
+    Err(ResolverError::DomainNotFound(format!(
+        "{clean} is not a known address"
+    )))
 }
 
 #[cfg(test)]

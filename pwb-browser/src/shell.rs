@@ -444,7 +444,7 @@ impl Shell {
                 .unwrap_or(0);
         }
         if let Some(theme) = value.get("theme").and_then(|v| v.as_str()) {
-            if !theme.trim().is_empty() {
+            if theme::is_valid_theme_id(theme.trim()) {
                 self.theme = theme.to_string();
             }
         }

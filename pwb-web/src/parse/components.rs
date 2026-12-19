@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use super::confine::within;
 use super::error::ParseError;
 use super::pml::parse_pml_markup;
 
@@ -29,8 +30,7 @@ pub(crate) fn extract_bundlables(
                     // `<component name="X" src="path.pml">` loads the body
                     // from a file; inline definitions use their children.
                     if let Some(src) = child.attributes.get("src").cloned() {
-                        let src_path = dir.join(&src);
-                        if let Ok(text) = fs::read_to_string(&src_path) {
+                        if let Some(Ok(text)) = within(dir, &src).map(fs::read_to_string) {
                             if let Ok(mut src_tree) = parse_pml_markup(&text) {
                                 if let Some(comp) = src_tree
                                     .children
@@ -68,7 +68,7 @@ pub(crate) fn extract_bundlables(
             Tag::Script => {
                 if let Some(src) = child.attributes.get("src").cloned() {
                     let name = src.split('/').next_back().unwrap_or(&src).to_string();
-                    if let Ok(bytes) = fs::read(dir.join(&src)) {
+                    if let Some(Ok(bytes)) = within(dir, &src).map(fs::read) {
                         js_entries.push((name, bytes));
                     } else {
                         eprintln!("[pwb-web] <script src=\"{}\"> not found", src);

@@ -913,3 +913,104 @@ fn shipped_pages_take_the_theme_page_palette() {
         "an authored page is only recolored when the browser ships it"
     );
 }
+
+/// A temp `.pwb` page plus a sibling text file, for origin tests.
+fn local_fixture(tag: &str) -> (std::path::PathBuf, String, String) {
+    let dir = std::env::temp_dir().join(format!("pwb-origin-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = pwb_web::bundle::create_bundle(
+        PlainNode::new(0, Tag::Document),
+        "disk page".to_string(),
+        None,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let path = dir.join("page.pwb");
+    std::fs::write(&path, page.serialize()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let other = dir.join("secret.pwb").to_string_lossy().into_owned();
+    std::fs::write(&other, page.serialize()).unwrap();
+    (dir, path, other)
+}
+
+fn title(h: &Harness) -> String {
+    h.app.dom_handle_render.dom.borrow().title.clone()
+}
+
+#[test]
+fn network_pages_cannot_navigate_to_local_files() {
+    let mut h = harness();
+    let (dir, page, _) = local_fixture("remote");
+    for url in [
+        page.clone(),
+        format!("file.pwb/{page}"),
+        format!("file://{page}"),
+    ] {
+        for scripted in [false, true] {
+            h.app.go("welcome.plain");
+            h.app.handle_pending_navigation(&url, scripted);
+            assert_ne!(title(&h), "disk page", "{url} (scripted {scripted})");
+            assert_eq!(h.app.shell.current_url(), "welcome.plain", "{url}");
+        }
+    }
+    // "Open link in new tab" goes through the same check.
+    h.app.go("welcome.plain");
+    let tabs = h.app.shell.tabs.len();
+    h.app.menu_link = Some(format!("file.pwb/{page}"));
+    h.app
+        .apply_menu_action(crate::context_menu::Action::OpenLinkNewTab);
+    assert_eq!(h.app.shell.tabs.len(), tabs);
+    assert_ne!(title(&h), "disk page");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn users_and_local_pages_open_local_files() {
+    let mut h = harness();
+    let (dir, page, other) = local_fixture("local");
+    h.app.go(&page);
+    assert_eq!(title(&h), "disk page");
+    assert_eq!(h.app.shell.current_url(), format!("file.pwb/{page}"));
+    assert!(crate::local_path::page_local_files());
+
+    h.app.handle_pending_navigation(&other, false);
+    assert_eq!(h.app.shell.current_url(), format!("file.pwb/{other}"));
+    assert_eq!(title(&h), "disk page");
+
+    h.app.go("welcome.plain");
+    assert!(!crate::local_path::page_local_files());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_typed_address_text_has_user_authority() {
+    let mut h = harness();
+    let (dir, page, _) = local_fixture("address");
+    h.app.go("welcome.plain");
+    let address = {
+        let dom = h.app.dom_handle_render.dom.borrow();
+        crate::shell::address_node_id(&dom.root).unwrap()
+    };
+    // A script rewriting the field does not make it the user's input.
+    {
+        let mut dom = h.app.dom_handle_render.dom.borrow_mut();
+        let node = super::dom::find_node_by_id(&mut dom.root, &address.to_string()).unwrap();
+        node.attributes.insert("value".to_string(), page.clone());
+    }
+    h.app.submit_address(address);
+    assert_ne!(title(&h), "disk page");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn settings_url_applies_only_listed_themes() {
+    let mut h = harness();
+    let before = h.app.shell.theme.clone();
+    for id in ["no/such/theme", "../x", "not-installed"] {
+        h.app.go(&format!("settings.plain?theme={id}"));
+        assert_eq!(h.app.shell.theme, before, "{id}");
+    }
+    h.app.go("settings.plain?theme=default-light");
+    assert_eq!(h.app.shell.theme, "default-light");
+}

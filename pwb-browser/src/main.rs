@@ -3,10 +3,11 @@
 //! `PWB_BOOTSTRAP`), or falls back to LAN discovery when none are. STUN and
 //! PeerExchange keep the path dialable and the peer table fresh.
 
+use pwb_browser::local_path;
 use pwb_browser::pipeline::{build_browser_app, run_event_loop};
 use pwb_browser::resolver::{
-    content_id_of, is_register_target, is_system_target, pwb_name_of,
-    resolve_url_or_file_with_context, search_query_of,
+    content_id_of, is_register_target, is_system_target, pwb_name_of, resolve_address_with_context,
+    search_query_of,
 };
 use pwb_core::crypto::PublicKey;
 use pwb_core::net::{
@@ -643,6 +644,15 @@ async fn main() {
         }
     }
 
+    // The command line is the user: a path becomes `file.pwb/<path>`.
+    let target = {
+        let registry = registry.lock().unwrap();
+        local_path::admit(&target, local_path::Origin::User, |name| {
+            registry.resolve(name).is_some()
+        })
+        .unwrap_or(target.clone())
+    };
+
     // Build the browser app for the initial target, then run the winit event
     // loop once. Navigation swaps the DOM bundle in place (see
     // `BrowserApp::navigate_to` and `about_to_wait` in pipeline/app.rs), so
@@ -712,7 +722,7 @@ async fn main() {
                 public_addr: domain.public_addr(),
                 peers: peers.clone(),
             };
-            resolve_url_or_file_with_context(
+            resolve_address_with_context(
                 &target,
                 &search,
                 &host,

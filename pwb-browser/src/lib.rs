@@ -14,6 +14,7 @@ pub mod event_handler;
 pub mod feather;
 pub mod js_runtime;
 pub mod layout;
+pub mod local_path;
 pub mod pipeline;
 pub mod render;
 pub mod resolver;

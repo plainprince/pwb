@@ -1418,6 +1418,8 @@ fn test_image_paints_a_scaled_png_inside_its_box() {
     let png = source.encode_png().expect("encode png");
     let path = std::env::temp_dir().join(format!("pwb-img-{}.png", std::process::id()));
     std::fs::write(&path, png).expect("write png");
+    // A file `src` is only honored for a page loaded from disk.
+    crate::local_path::set_page_local_files(true);
 
     let image = crate::layout::LayoutBox {
         node_id: 9,

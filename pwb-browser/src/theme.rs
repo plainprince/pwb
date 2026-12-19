@@ -1108,6 +1108,11 @@ fn recolor_node(node: &mut crate::dom::DomNode, page: &PageColors) {
 // Theme store (~/.pwb/themes)
 // ---------------------------------------------------------------------------
 
+/// A theme id is a file stem inside the themes directory, never a path.
+pub fn is_valid_theme_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('.') && !id.contains(['/', '\\', ':', '?', '\0'])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeInfo {
     pub id: String,
@@ -1228,6 +1233,10 @@ impl ThemeStore {
     /// Load a theme by id, falling back to the hardcoded dark theme for unknown
     /// or unreadable files.
     pub fn load(&self, id: &str) -> Theme {
+        if !is_valid_theme_id(id) {
+            eprintln!("[Theme] Ignoring an invalid theme id; using default dark");
+            return Theme::default_dark();
+        }
         if let Some(source) = self.read(id) {
             match Theme::parse(&source) {
                 Ok(mut theme) => {
@@ -1251,11 +1260,17 @@ impl ThemeStore {
     }
 
     fn read(&self, id: &str) -> Option<String> {
+        if !is_valid_theme_id(id) {
+            return None;
+        }
         let path = self.dir.join(format!("{id}.ptheme"));
         std::fs::read_to_string(path).ok()
     }
 
     fn fingerprint(&self, id: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+        if !is_valid_theme_id(id) {
+            return None;
+        }
         let path = self.dir.join(format!("{id}.ptheme"));
         let metadata = std::fs::metadata(path).ok()?;
         Some((metadata.len(), metadata.modified().ok()))
@@ -1969,5 +1984,40 @@ mod tests {
             node.attributes.get("height").map(String::as_str),
             Some(format!("{}px", metrics.chrome_height).as_str())
         );
+    }
+}
+
+#[cfg(test)]
+mod theme_id_tests {
+    use super::*;
+
+    #[test]
+    fn theme_ids_are_never_paths() {
+        for id in [
+            r"\\h\s\x",
+            "//h/s",
+            r"\??\UNC\h\s",
+            "C:x",
+            "../x",
+            ".hidden",
+            "a?b",
+            "",
+        ] {
+            assert!(!is_valid_theme_id(id), "{id:?}");
+        }
+        assert!(is_valid_theme_id("default-dark"));
+
+        // A real file one level above the themes directory stays unread.
+        let root = std::env::temp_dir().join(format!("pwb-theme-id-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("themes")).unwrap();
+        std::fs::write(
+            root.join("outside.ptheme"),
+            "{ name: 'Outside', dark: true }",
+        )
+        .unwrap();
+        let theme = ThemeStore::new(root.join("themes")).load("../outside");
+        assert_ne!(theme.name, "Outside");
+        assert_eq!(theme.id, "default-dark");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

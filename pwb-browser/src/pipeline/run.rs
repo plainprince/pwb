@@ -209,6 +209,8 @@ pub fn build_browser_app(
         last_theme_check: std::time::Instant::now(),
         debug_mode,
         shown_page_errors: 0,
+        page_origin: crate::local_path::Origin::RemotePage,
+        typed_address: None,
     })
 }
 

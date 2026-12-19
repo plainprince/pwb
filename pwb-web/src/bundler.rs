@@ -457,6 +457,52 @@ fn code_mask(source: &str) -> Vec<bool> {
     mask
 }
 
+/// `lightningcss` file access limited to the site directory, so `@import`
+/// cannot name files elsewhere.
+struct SiteProvider<'p> {
+    root: &'p Path,
+    files: lightningcss::bundler::FileProvider,
+}
+
+impl SiteProvider<'_> {
+    fn confined(&self, file: &Path) -> std::io::Result<std::path::PathBuf> {
+        file.strip_prefix(self.root)
+            .ok()
+            .and_then(|relative| relative.to_str())
+            .and_then(|relative| crate::parse::within(self.root, relative))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "@import outside the site directory",
+                )
+            })
+    }
+}
+
+impl lightningcss::bundler::SourceProvider for SiteProvider<'_> {
+    type Error = std::io::Error;
+
+    fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
+        self.confined(file)?;
+        self.files.read(file)
+    }
+
+    fn resolve(
+        &self,
+        specifier: &str,
+        originating_file: &Path,
+    ) -> Result<lightningcss::bundler::ResolveResult, Self::Error> {
+        // Checked before joining: an absolute specifier replaces the base.
+        if !crate::parse::is_relative_inside(specifier) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "@import outside the site directory",
+            ));
+        }
+        self.files.resolve(specifier, originating_file)
+    }
+}
+
 /// Bundle all `.css` files into a single non-minified stylesheet via
 /// `lightningcss`, resolving `@import` chains relative to the site directory.
 /// Returns the CSS text, or an empty string when there is nothing to bundle.
@@ -477,7 +523,10 @@ pub fn bundle_css_files(site_dir: &Path, css_files: &[String]) -> String {
     }
 
     let mut css = String::new();
-    let provider = lightningcss::bundler::FileProvider::new();
+    let provider = SiteProvider {
+        root: site_dir,
+        files: lightningcss::bundler::FileProvider::new(),
+    };
     let mut bundler = lightningcss::bundler::Bundler::new(
         &provider,
         None,

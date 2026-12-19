@@ -711,3 +711,37 @@ fn test_repeated_selectors_preserve_declaration_source_order() {
         );
     }
 }
+
+#[test]
+fn site_references_cannot_leave_the_site_directory() {
+    let root = std::env::temp_dir().join(format!("pwb-confine-{}", std::process::id()));
+    let site = root.join("site");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(root.join("secret.js"), "SECRET_SCRIPT();").unwrap();
+    std::fs::write(root.join("secret.pml"), "<text>SECRET_COMPONENT</text>").unwrap();
+    std::fs::write(root.join("secret.css"), ".x { color: #123456; }").unwrap();
+    std::fs::write(site.join("ok.js"), "OK_SCRIPT();").unwrap();
+    let absolute = root.join("secret.js").to_string_lossy().into_owned();
+    std::fs::write(
+        site.join("index.pml"),
+        format!(
+            "<plain><component name=\"c\" src=\"../secret.pml\"></component>\
+             <view><import component=\"c\"></import></view>\
+             <script src=\"../secret.js\"></script>\
+             <script src=\"{absolute}\"></script>\
+             <script src=\"ok.js\"></script></plain>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(site.join("a.css"), "@import \"../secret.css\";\n.y {}\n").unwrap();
+
+    let parsed = crate::parse::parse_site_directory(&site).unwrap();
+    let script = String::from_utf8(parsed.script_payload.unwrap()).unwrap();
+    assert!(script.contains("OK_SCRIPT"));
+    assert!(!script.contains("SECRET_SCRIPT"), "{script}");
+    assert!(!format!("{:?}", parsed.components).contains("SECRET_COMPONENT"));
+    let css = crate::bundler::bundle_css_files(&site, &["a.css".to_string()]);
+    assert!(!css.contains("123456") && !css.contains("#123"), "{css}");
+    let _ = std::fs::remove_dir_all(&root);
+}
