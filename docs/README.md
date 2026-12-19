@@ -17,6 +17,7 @@ Everything you need to understand how PlainWeb works, linked in one place.
 ## Security
 
 - [Security Model — Onion Routing](security.md) — what the onion design protects against and what it does not.
+- [Private mode](private-mode.md) — opt-in client mode that reaches the network only through a gateway over Tor; how to run it, Docker, and its limits.
 
 ## Design
 

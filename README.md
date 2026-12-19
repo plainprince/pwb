@@ -58,7 +58,7 @@ BitTorrent and IPFS are the file-sharing case. A torrent is named by its infohas
 
 ## Security
 
-Privacy here is precise. Read the [security model](docs/security.md) for what the onion design protects against, and what it does not.
+Privacy here is precise. Read the [security model](docs/security.md) for what the onion design protects against, and what it does not. For an IP that PlainWeb peers cannot see, [private mode](docs/private-mode.md) sends all traffic through a gateway over Tor (opt-in, client-only; use the [Docker example](deploy/private-mode/README.md) to keep it isolated).
 
 ## Three layers
 
