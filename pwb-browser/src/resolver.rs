@@ -573,6 +573,25 @@ mod tests {
     }
 
     #[test]
+    fn address_resolution_never_falls_back_to_a_bare_path() {
+        // `Cargo.toml` exists in the test's working directory.
+        let result = resolve_address_with_context(
+            "Cargo.toml",
+            &SearchEngine::new(),
+            &ArtifactHost::new(),
+            &DomainRegistry::new(),
+            &IdentityManager::new(),
+            0,
+            &[],
+            NetworkSnapshot::default(),
+            ChatSnapshot::default(),
+            RoomSnapshot::default(),
+            BlogSnapshot::default(),
+        );
+        assert!(matches!(result, Err(ResolverError::DomainNotFound(_))));
+    }
+
+    #[test]
     fn test_missing_local_file_is_io_error() {
         let search = SearchEngine::new();
         let host = ArtifactHost::new();
