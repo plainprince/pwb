@@ -11,10 +11,11 @@
 //!              | payload len (4) | signature (64) | JSON message | random padding
 //! ```
 //!
-//! The originator signs the reassembled message with its identity key, so the
-//! exit hop can attribute the request even though the onion path hides the
-//! origin address. Every fragment is independently encapsulated and routed;
-//! an observer sees only fixed 512-byte cells.
+//! The originator signs the reassembled message, so the exit hop can attribute
+//! it to a key: a throwaway one for private lookups, the node identity for chat
+//! and other callers that want to be known. Every fragment is independently
+//! encapsulated and routed in a fixed 512-byte cell. A cell keeps its ephemeral
+//! key and payload ciphertext across hops, so colluding relays can link it.
 //!
 //! ## Fixed-size envelopes
 //!
@@ -28,12 +29,14 @@
 //! ## Return circuits
 //!
 //! A request can carry a **return path**: the relays (entry first) and the
-//! entry hop's dial address that a responder should use to get an answer back
-//! to the originator. The originator builds it from a suffix of the outbound
-//! path plus its own onion key appended, so the responder never learns the
-//! originator's address — it only sees the first return relay. Replies are
-//! correlated by the request id and delivered to
-//! [`super::NodeEngine::send_onion_request`], which waits for them.
+//! first return hop's dial address that a responder should use to get an answer
+//! back to the originator. The originator builds it from the outbound path
+//! without its exit, reversed, plus a one-time return key that the entry relay
+//! agreed to forward (see `return_keys`). The request therefore carries neither
+//! the originator's address nor its long-term onion key. The responder does see
+//! every relay on the path. Replies are correlated by the request id and
+//! delivered to [`super::NodeEngine::send_onion_request`], which waits for
+//! them.
 //!
 //! Reassembly is bounded (entry count, buffered bytes, and TTL) so a peer
 //! cannot pin memory by sending incomplete fragment sets.
@@ -96,9 +99,12 @@ impl OnionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnionReturnPath {
     /// Dial address of the first return relay (the request's second-to-last
-    /// hop). The responder sends the reply cells here.
+    /// hop). The responder sends the reply cells here. In a delivered
+    /// [`OnionRequest`] this is the address the request arrived from; the
+    /// address the requester wrote on the wire is discarded.
     pub first_hop: SocketAddr,
-    /// Relays to traverse, entry first, ending at the originator's onion key.
+    /// Relays to traverse, entry first, ending at the originator's one-time
+    /// return key.
     pub path: Vec<DhPublicKey>,
 }
 
@@ -113,7 +119,8 @@ impl OnionReturnPath {
 /// an answer back through the same circuit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnionRequest {
-    /// The authenticated originator identity (never its address).
+    /// The key that signed the request: a throwaway key or the originator's
+    /// identity, as the originator chose. Never an address.
     pub sender: PublicKey,
     /// Correlation id to echo on the reply.
     pub request_id: [u8; ID_LEN],

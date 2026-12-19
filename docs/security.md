@@ -5,7 +5,7 @@ does **not**. This document scopes the onion layer only; see
 [§2 Onion Routing & Encryption](design/02-onion-routing.md) for the design and
 [Protocol Reference](protocol.md) for pinned constants.
 
-> **Status (updated 2026-10-19): the onion layer is wired into `NodeEngine`.**
+> **Status (updated 2026-12-19): the onion layer is wired into `NodeEngine`.**
 > Ordinary `NetworkMessage`s travel in signed, encrypted envelopes
 > (`pwb-core/src/net/envelope.rs`): ephemeral X25519 + ChaCha20-Poly1305, an
 > Ed25519 signature over the header and ciphertext, replay protection, and
@@ -13,9 +13,11 @@ does **not**. This document scopes the onion layer only; see
 > ahead of envelope decoding and relayed hop-by-hop from the relay's own
 > socket; its payload is chunked across cells, reassembled at the exit, and
 > delivered with the originator's signature. Requests can attach a return path
-> (the relays back to the originator plus the entry relay's dial address), so
-> an exit answers through the same circuit with [`NodeEngine::send_onion_reply`]
-> without ever learning the requester's address. The guarantees below apply to
+> (the earlier relays in reverse, ending at a **one-time return key**), so an
+> exit answers through the same circuit with [`NodeEngine::send_onion_reply`].
+> The request carries neither the requester's address nor its long-term onion
+> key; [what the exit can still learn](#1-the-exit-hop-sees-the-request) is
+> listed below. The guarantees below apply to
 > messages sent through [`NodeEngine::send_onion`] or
 > [`NodeEngine::send_onion_request`]; an ordinary envelope still reveals the
 > sender's real address to its directly-connected recipient, which is the point
@@ -46,14 +48,15 @@ hop `i` can compute `shared_i`, so:
   payload sub-key only.
 - The exit hop decrypts the payload, but no earlier hop can.
 
-### 2. Wire metadata: payload length, packet type, path length
+### 2. Wire metadata: payload length and packet type
 
 Every cell is exactly `CELL_SIZE` bytes. The payload region is a **fixed-size**
 plaintext (length prefix + payload + random padding) before sealing, so the
 ciphertext length never reveals the plaintext size. `cell_kind` is framing only
 and never encodes a query/packet type. Consequently an observer cannot learn the
-query contents, its length, the packet type, the path length, or the hop count
-from the wire image.
+query contents, its exact length, or the packet type from a cell. The number of
+cells shows which of the two envelope classes (4 KiB or 48 KiB) a message is in,
+and an exit reads the hop count from the return path.
 
 ### 3. Hook position and "final hop" indistinguishability
 
@@ -79,14 +82,47 @@ and content/artifact fetches by default. `--direct` switches those lookups to
 the authenticated direct transport, where the peer sees this machine's address;
 there is no silent direct fallback when a circuit cannot be built.
 
-### 5. Destination / path-length inference resistance
+### 5. Hiding the requester's identity from the exit
 
-`randomize_path` builds each request's path from the caller's active route plus a
-uniformly random number of dummy relays (0 ..= remaining slots), scattered over
-the interior gaps. Entry stays first, exit stays last, the active route survives
-as an ordered subsequence, and total length varies per request across
-`MIN_HOPS..=MAX_LAYER_SLOTS`. Repeated requests over the same route are therefore
-not linkable by length.
+A reply needs a return path, and the exit reads all of it. Its last hop is a
+**one-time X25519 key**, generated for that request and registered with the
+entry relay in a sealed `ReturnKeyRegister` message, which the entry
+acknowledges. The entry forwards reply cells naming that key to the requester.
+Consequences:
+
+- The requester's long-term onion key (derivable from its identity) never
+  appears in a request, and two requests never share a return key.
+- A one-time key only accepts the reply to its own request. It never forwards a
+  cell, and a reply addressed to the long-term key is ignored, so an exit cannot
+  confirm a guess about who is asking by watching what gets accepted.
+- Without an acknowledgement the request is **not sent**. Another entry is
+  tried (never another exit), and there is no fallback to the long-term key.
+- A relay holds at most 256 registrations per peer (dropping that peer's oldest)
+  and 4096 in total (refusing new ones), each for at most 60 seconds. Many
+  identities can fill the total and make a relay refuse new requests.
+
+Private search, content fetch, and `.pwb` resolution also sign each request with
+a throwaway key and number it at random. Chat, and any caller of
+`send_onion_request` or `send_onion`, signs with the node identity: there the
+exit is meant to know who is asking.
+
+#### Where the exit sends a reply
+
+A reply can be many times larger than its request (a 4 KiB envelope in, up to
+48 KiB out, about 535 cells), so the requester must not choose who receives it.
+The exit discards the first-return-relay address written in the request and
+answers the source address of the cell that completed the request. It does not
+look the relay up in its peer table: gossip can file any address under any key,
+and an exit need not know that relay. Limits:
+
+- Cells carry no proof of their source. A sender able to **spoof UDP source
+  addresses** can still aim one reply at a third party, per request it sends.
+  Nothing here requires a return-routability check.
+- An exit running an older version still sends to the address in the request.
+- Relays after the first return relay are resolved from each relay's own peer
+  table (or its return-key registrations), one cell out per cell in. Those
+  tables include gossiped, unverified addresses, so a relay can be made to send
+  single cells to an address it has only heard about, without amplification.
 
 ### 6. Timing and traffic analysis (raised cost)
 
@@ -126,13 +162,30 @@ next hop.
 The payload is sealed to the **exit hop** — by construction the last relay
 decrypts it. Unless the application adds its own end-to-end encryption *above*
 the onion layer, the exit learns the query/content. The destination service is
-part of the path, so it necessarily knows it was the recipient.
+part of the path, so it necessarily knows it was the recipient. It also learns:
 
-### 2. The entry hop sees the originator
+- every relay of the circuit, the entry included, and therefore the path
+  length, plus the address of the first return relay (the hop that delivered
+  the request) and whatever address the requester wrote for it;
+- the signer of the request: a throwaway key for private lookups, the node
+  identity for chat and other identity-signed requests;
+- timing. Circuits are built only from the requester's **direct peers**, so the
+  exit is normally a peer that already knows the requester's identity and IP
+  address. Nothing in the request names them, but the exit can correlate its
+  arrival with that peer's other traffic (pings, peer exchange, the peer table
+  announced before a process's first private query). In a swarm of a few nodes
+  there are very few possible requesters.
 
-The entry relay is the originator's first peer: it observes the originator's real
-source IP and the timing/existence of the originator's traffic. Origin IP masking
-protects the originator from *downstream* hops, not from the entry hop it chose.
+### 2. The entry hop sees the originator, and cells are linkable
+
+The entry relay is the originator's first peer: it observes the originator's
+real source IP, its identity, the one-time return key it registers, and the
+timing of its traffic. There are no guard nodes.
+
+A cell keeps the **same ephemeral key and payload ciphertext on every hop**.
+Any two relays on a circuit, or an observer of two of its links, can match
+cells byte for byte without timing analysis. So an entry that colludes with
+**any** later relay, the exit included, links the originator to the request.
 
 ### 3. Endpoint compromise
 
@@ -144,16 +197,17 @@ starts above the local endpoint.
 
 A network-wide adversary that observes **both** ends of a link can correlate the
 distinctive timing (and count/rate) of a cell entering one relay with a cell
-leaving another. Fixed cell sizes, path randomization, and cover traffic defeat
-*content* and *length* analysis and raise the cost of timing analysis, but they
-do not defeat a global observer that sees enough links. Cover traffic also costs
+leaving another, or simply match the unchanged cell bytes. Fixed cell sizes
+hide content and cover traffic raises the cost of timing analysis, but neither
+defeats an observer that sees enough links. Cover traffic also costs
 bandwidth and only helps where it is actually running: pass `--cover-traffic`
 to enable it.
 
 ### 5. Colluding relays and Sybil path capture
 
-Anonymity depends on path *selection*: `randomize_path` trusts the caller-supplied
-active route and candidate pool. If an adversary controls a large fraction of
+Anonymity depends on path *selection*. Request paths are **not** length
+randomized: they are 3 to 5 relays chosen by swarm size and health
+(`pwb-node::privacy`). `randomize_path` pads only cover-traffic paths. If an adversary controls a large fraction of
 relays (Sybil) or holds the entry and exit positions (end-to-end collusion), it
 can deanonymize. There are **no entry guards** / fixed first hops, so the
 predecessor and traffic-confirmation attacks against random path selection remain
@@ -192,7 +246,7 @@ transfer by its exact length. The framing still does **not** hide that the
 cells belong to one message: they share a fragment id, leave the originator at
 the same time, and traverse the same path. An observer that sees both ends can
 correlate timing (and distinguish the two envelope classes) even though
-payloads, exact sizes, and path lengths stay hidden.
+payloads and exact sizes stay hidden.
 
 ### 9. Non-onion metadata
 
@@ -243,7 +297,14 @@ to the STUN operator. Operators who do not want this disclosure can run their
 own STUN server (or none) and accept LAN-only reachability.
 
 
-### 12. Out of scope
+### 12. Hole punching discloses your address to the rendezvous' choice
+
+A `PunchSignal` makes a node send signed probes to an address. It is honoured
+only from a rendezvous the node asked for that target in the last 10 seconds, or
+(for the target side, which asks nothing) one it dialled itself or configured as
+a bootstrap peer. Such a rendezvous is still trusted to name the address.
+
+### 13. Out of scope
 
 This document covers the onion transport only. Content authenticity and
 verification of `.pwb` bundles, domain/credit Sybil resistance, search-ranking
@@ -257,11 +318,14 @@ their own design docs.
 | Threat | Protected? |
 |--------|-----------|
 | Relay/observer reading payload contents | Yes |
-| Payload length, packet type, path length on the wire | Yes |
+| Exact payload length and packet type on the wire | Yes (two envelope size classes remain visible) |
+| Path length | No (the exit reads it from the return path; paths are not randomized) |
 | Distinguishing the final hop from an intermediate hop | Yes |
-| Origin IP revealed to downstream relays | Yes |
-| Length-based linkability across requests | Yes (randomized paths) |
-| Origin address revealed to the exit when replying | Yes (reply enters at the previous hop) |
+| Origin IP revealed to downstream relays by a request | Yes (but relays are direct peers and already know it) |
+| Requester's long-term key in the return path | Yes (one-time return key; fails closed) |
+| Exit made to flood a third party with a reply | Yes, except by a sender that spoofs UDP source addresses (upgraded exits) |
+| Requester identified by the signer of the request | Private lookups: yes. Chat and identity-signed requests: no, by design |
+| Cells linkable across hops by colluding relays | No |
 | Correlating the cells of one multi-cell message | Partial (fixed envelope classes hide exact size; shared fragment id and timing remain) |
 | Timing characterization of one relay | Mitigated (cover traffic when enabled) |
 | Recorded cells decrypted after a relay key leaks | Yes (per-cell forward secrecy) |

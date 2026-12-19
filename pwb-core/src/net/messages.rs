@@ -860,6 +860,18 @@ pub enum NetworkMessage {
         from_addr: SocketAddr,
     },
 
+    /// Ask a directly connected entry relay to forward onion cells naming
+    /// `return_key` to the sender for `ttl_secs` (capped by the relay). Sent
+    /// sealed. Relays that predate this variant ignore it, and the requester
+    /// then sends no request through them.
+    ReturnKeyRegister { return_key: [u8; 32], ttl_secs: u16 },
+
+    /// The relay's answer to [`Self::ReturnKeyRegister`].
+    ReturnKeyAck {
+        return_key: [u8; 32],
+        accepted: bool,
+    },
+
     /// Forward a message through a relay for a peer that cannot be dialed
     /// directly (symmetric NAT/CGNAT).
     ///
@@ -1318,6 +1330,11 @@ pub enum NetworkError {
 
     #[error("Timeout")]
     Timeout,
+
+    /// The entry relay did not accept a one-time return key (it is old, full,
+    /// or unreachable), so the request was not sent.
+    #[error("entry relay did not acknowledge the one-time return key; request not sent")]
+    ReturnKeyUnacknowledged,
 
     #[error(transparent)]
     Onion(#[from] OnionError),

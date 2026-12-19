@@ -56,7 +56,7 @@ pwb-node --connect 'plain://nodes.plain?connect=<ip:port>/<pubkey>' --search 'te
 pwb-node --host ./mysite --claim mysite.pwb
 
 # Ask the swarm for a private (onion-routed) search answer; the exit replies
-# through the return circuit and never learns this node's address
+# through the return circuit; the request names neither this node's address nor its identity
 pwb-node --bootstrap '<host:port>/<hex_pubkey>' --private-search 'term'
 
 # Chat with a peer from the daemon itself: an E2EE REPL over stdin that

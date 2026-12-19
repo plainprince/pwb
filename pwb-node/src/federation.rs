@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -179,6 +179,8 @@ pub struct DistributedSearch {
     pending_queries: Mutex<HashMap<u64, mpsc::UnboundedSender<NetworkMessage>>>,
     pending_fetches: Mutex<HashMap<ContentId, mpsc::UnboundedSender<Vec<u8>>>>,
     next_query_id: AtomicU64,
+    /// Whether the peer table was announced ahead of a private query.
+    announced_for_private: AtomicBool,
     /// Fetch artifacts announced by peers automatically. Disabled for a
     /// privacy-mode browser: a peer could otherwise announce a unique content
     /// id and observe which browser fetches it, tying that interest to the
@@ -212,6 +214,7 @@ impl DistributedSearch {
             pending_queries: Mutex::new(HashMap::new()),
             pending_fetches: Mutex::new(HashMap::new()),
             next_query_id: AtomicU64::new(1),
+            announced_for_private: AtomicBool::new(false),
             auto_fetch: true,
             serve_direct_artifacts: true,
             serve_direct_queries: true,
@@ -910,7 +913,8 @@ impl DistributedSearch {
     /// Federated search over onion circuits: the local index contributes its
     /// own postings, and every remote shard answer is requested through a
     /// three-hop circuit ending at that shard's responsible node. Shard nodes
-    /// learn the term and query id but never the requester's address.
+    /// learn the term and the circuit's relays; the request names neither the
+    /// requester's address nor its identity (see `docs/security.md`).
     ///
     /// Returns an error instead of silently falling back to direct traffic when
     /// the swarm is too small to build a circuit. A partial result is returned
@@ -929,7 +933,12 @@ impl DistributedSearch {
         // next hop of the circuit it is asked to forward. Hand every direct
         // peer the table first (the same message the periodic loop sends),
         // so relays can resolve each other before the first cell arrives.
-        self.engine.announce_peer_table_now(self.keypair.public);
+        // Only once: this goes out under our identity to every direct peer,
+        // exits included, so repeating it before each query would let an exit
+        // pair the two by timing. The periodic exchange covers later joiners.
+        if !self.announced_for_private.swap(true, Ordering::Relaxed) {
+            self.engine.announce_peer_table_now(self.keypair.public);
+        }
         let terms = search::tokenize(query);
         let mut postings = Vec::new();
         let mut receipts = Vec::new();
@@ -970,10 +979,12 @@ impl DistributedSearch {
             return Ok(outcome);
         }
 
-        let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
         let mut tasks = JoinSet::new();
         let mut path_error: Option<PrivacyError> = None;
         for responder in &responders {
+            // Random per exit: the node-wide counter also numbers
+            // identity-signed queries, which would link the two.
+            let query_id: u64 = rand::random();
             let path = match privacy::select_path_dynamic(&self.engine, Some(*responder)) {
                 Ok(path) => path,
                 Err(error) => {

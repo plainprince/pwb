@@ -1374,10 +1374,11 @@ async fn test_onion_request_reply_circuit_round_trips() {
         return_path.first_hop, addr_b,
         "reply enters at the last relay"
     );
-    assert_eq!(
-        return_path.path.last(),
-        Some(&DhPublicKey::from_ed25519(&kp_origin.public).unwrap()),
-        "return path ends at the origin's onion key"
+    assert!(
+        !return_path
+            .path
+            .contains(&DhPublicKey::from_ed25519(&kp_origin.public).unwrap()),
+        "return path ends at a one-time key, never the origin's onion key"
     );
     assert!(
         !return_path
