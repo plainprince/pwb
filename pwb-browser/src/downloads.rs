@@ -493,6 +493,25 @@ mod tests {
     }
 
     #[test]
+    fn download_names_with_dotdot_stay_inside_the_target_dir() {
+        let dir = temp_dir("traversal");
+        let outside = dir
+            .parent()
+            .unwrap()
+            .join(format!("pwb-escape-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let download = Download {
+            name: format!("../../{}", outside.file_name().unwrap().to_string_lossy()),
+            bytes: b"escaped".to_vec(),
+        };
+        let saved = save_download(&dir, &download).expect("saved");
+        assert!(saved.starts_with(&dir));
+        assert_eq!(saved.parent().unwrap(), dir.as_path());
+        assert!(!outside.exists());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"escaped");
+    }
+
+    #[test]
     fn saving_a_page_writes_the_bundle_and_its_images() {
         let dir = temp_dir("page");
         let src_dir = temp_dir("page-src");
