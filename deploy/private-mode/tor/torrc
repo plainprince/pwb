@@ -1,0 +1,7 @@
+# Common settings. SocksPort and HiddenService* come from the compose files.
+DataDirectory /var/lib/tor
+Log notice stdout
+
+# Loopback only, cookie authentication: used by the image health check.
+ControlPort 127.0.0.1:9051
+CookieAuthentication 1

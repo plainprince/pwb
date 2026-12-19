@@ -1,0 +1,84 @@
+# PlainWeb gateway behind a Tor onion service. The gateway TCP port (7930) is
+# not published: the only way in from outside is the onion address.
+#
+# REQUIRES a pwb-node image with gateway mode. Images built before it ignore
+# --gateway-listen and run as an ordinary public node.
+name: pwb-gateway
+
+services:
+  gateway:
+    build:
+      context: ../..
+    image: ${PWB_IMAGE:-pwb-node:local}
+    # An ordinary public node (it joins the swarm) that also serves clients.
+    command:
+      - --listen
+      - 0.0.0.0:7921
+      - --no-stun
+      - --data
+      - /var/lib/pwb
+      - --identity
+      - /var/lib/pwb/identity.json
+      - --health-addr
+      - 127.0.0.1:7711
+      # Only on the network shared with Tor.
+      - --gateway-listen
+      - 172.31.214.2:7930
+      # All onion clients arrive from the Tor container's one address, so the
+      # per-address limit (default 4) must equal the total client limit.
+      - --gateway-max-per-ip
+      - "256"
+    networks:
+      front:
+        ipv4_address: 172.31.214.2
+      swarm: {}
+    # Optional, if other nodes should be able to reach this one directly:
+    # ports:
+    #   - "7921:7921/udp"
+    volumes:
+      - gateway-data:/var/lib/pwb
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 2.0
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  tor:
+    build: ./tor
+    image: pwb-tor:local
+    command:
+      - --SocksPort
+      - "0"
+      - --HiddenServiceDir
+      - /var/lib/tor/onion
+      - --HiddenServicePort
+      - 7930 172.31.214.2:7930
+    depends_on:
+      - gateway
+    networks:
+      front:
+        ipv4_address: 172.31.214.3
+      egress: {}
+    volumes:
+      # Holds the onion service key: it is the gateway's address.
+      - onion-state:/var/lib/tor
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  front:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 172.31.214.0/24
+  swarm: {}
+  egress: {}
+
+volumes:
+  gateway-data:
+  onion-state:

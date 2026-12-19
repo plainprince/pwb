@@ -1,0 +1,79 @@
+# Private PlainWeb client: pwb-node has no route out except through Tor.
+#
+# REQUIRES a pwb-node image with private mode. Images built before it ignore
+# the unknown flags and start an ordinary PUBLIC node. The internal network
+# below still blocks its traffic, but it is not a private client.
+name: pwb-private
+
+services:
+  tor:
+    build: ./tor
+    image: pwb-tor:local
+    # SOCKS listens on the internal network only, never on the egress side.
+    command:
+      - --SocksPort
+      - 172.31.213.2:9050
+      - --SocksPolicy
+      - accept 172.31.213.0/24,reject *
+    networks:
+      private:
+        ipv4_address: 172.31.213.2
+      egress: {}
+    volumes:
+      - tor-state:/var/lib/tor
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  pwb:
+    build:
+      context: ../..
+    image: ${PWB_IMAGE:-pwb-node:local}
+    # The private-mode flags are part of the entrypoint so that arguments given
+    # to "docker compose run" are added to them and cannot replace them. This
+    # also discards the image CMD, whose --listen and --health-addr private
+    # mode refuses.
+    entrypoint:
+      - /usr/local/bin/pwb-node
+      - --private
+      - --proxy
+      - 172.31.213.2:9050
+      - --gateway
+      - ${PWB_GATEWAY:?set PWB_GATEWAY to <address>.onion:7930/<gateway key, 64 hex>}
+    command: []
+    # The image health check asks the health endpoint, which private mode
+    # does not start.
+    healthcheck:
+      disable: true
+    depends_on:
+      tor:
+        condition: service_healthy
+    networks:
+      - private
+    volumes:
+      # A volume of its own: never reuse a public node's identity. The private
+      # profile is /var/lib/pwb/.pwb/private.
+      - private-data:/var/lib/pwb
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1.0
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  # No route out. "isolated" also removes the Docker host's own address from
+  # this network (needs Docker Engine 28 or newer).
+  private:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 172.31.213.0/24
+  egress: {}
+
+volumes:
+  private-data:
+  tor-state:
