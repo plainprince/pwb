@@ -97,9 +97,11 @@ Consequences:
   confirm a guess about who is asking by watching what gets accepted.
 - Without an acknowledgement the request is **not sent**. Another entry is
   tried (never another exit), and there is no fallback to the long-term key.
-- A relay holds at most 256 registrations per peer (dropping that peer's oldest)
-  and 4096 in total (refusing new ones), each for at most 60 seconds. Many
-  identities can fill the total and make a relay refuse new requests.
+- A relay accepts a registration only from an address that answered its `Ping`,
+  and holds at most 256 per peer, 256 per source address (IPv6 /64) and 4096 in
+  total, each for at most 60 seconds. A full table drops the oldest key of the
+  heaviest source. An attacker with thousands of real addresses can still
+  shorten other requesters' registrations.
 
 Private search, content fetch, and `.pwb` resolution also sign each request with
 a throwaway key and number it at random. Chat, and any caller of
@@ -115,9 +117,11 @@ answers the source address of the cell that completed the request. It does not
 look the relay up in its peer table: gossip can file any address under any key,
 and an exit need not know that relay. Limits:
 
-- Cells carry no proof of their source. A sender able to **spoof UDP source
-  addresses** can still aim one reply at a third party, per request it sends.
-  Nothing here requires a return-routability check.
+- Cells carry no proof of their source, so an exit delivers a request only
+  after the address it came from echoes a punch probe. A sender spoofing a UDP
+  source gets two 113-byte probes sent there, not the reply. **Exception:** the
+  spoofed address of a PlainWeb node echoes the probe and then receives the
+  reply cells (which it discards).
 - An exit running an older version still sends to the address in the request.
 - Relays after the first return relay are resolved from each relay's own peer
   table (or its return-key registrations), one cell out per cell in. Those
@@ -173,14 +177,22 @@ part of the path, so it necessarily knows it was the recipient. It also learns:
   exit is normally a peer that already knows the requester's identity and IP
   address. Nothing in the request names them, but the exit can correlate its
   arrival with that peer's other traffic (pings, peer exchange, the peer table
-  announced before a process's first private query). In a swarm of a few nodes
-  there are very few possible requesters.
+  announced before a process's first private query, which is separated from the
+  query only by a random 0.5 to 2 s). In a swarm of a few nodes there are very
+  few possible requesters.
+- the requester's identity, if it was recently its **entry**. A registration is
+  signed with the node identity and precedes the throwaway-signed request by
+  milliseconds. A requester therefore keeps one entry relay and keeps it out of
+  its exits, but cannot when every usable relay is also an exit (small swarms,
+  or a fan-out over all direct peers), after an entry fails, or across a
+  restart. Return keys are not registered ahead of time.
 
 ### 2. The entry hop sees the originator, and cells are linkable
 
 The entry relay is the originator's first peer: it observes the originator's
 real source IP, its identity, the one-time return key it registers, and the
-timing of its traffic. There are no guard nodes.
+timing of its traffic. One entry relay is reused for 10 minutes; there are no
+long-lived guard nodes.
 
 A cell keeps the **same ephemeral key and payload ciphertext on every hop**.
 Any two relays on a circuit, or an observer of two of its links, can match
@@ -301,8 +313,9 @@ own STUN server (or none) and accept LAN-only reachability.
 
 A `PunchSignal` makes a node send signed probes to an address. It is honoured
 only from a rendezvous the node asked for that target in the last 10 seconds, or
-(for the target side, which asks nothing) one it dialled itself or configured as
-a bootstrap peer. Such a rendezvous is still trusted to name the address.
+(for the target side, which asks nothing) a configured bootstrap peer or one the
+application named with `trust_rendezvous`. Such a rendezvous is still trusted to
+name the address, at a limited rate.
 
 ### 13. Out of scope
 
@@ -323,7 +336,7 @@ their own design docs.
 | Distinguishing the final hop from an intermediate hop | Yes |
 | Origin IP revealed to downstream relays by a request | Yes (but relays are direct peers and already know it) |
 | Requester's long-term key in the return path | Yes (one-time return key; fails closed) |
-| Exit made to flood a third party with a reply | Yes, except by a sender that spoofs UDP source addresses (upgraded exits) |
+| Exit made to flood a third party with a reply | Yes, unless the spoofed third party is itself a PlainWeb node (upgraded exits) |
 | Requester identified by the signer of the request | Private lookups: yes. Chat and identity-signed requests: no, by design |
 | Cells linkable across hops by colluding relays | No |
 | Correlating the cells of one multi-cell message | Partial (fixed envelope classes hide exact size; shared fragment id and timing remain) |

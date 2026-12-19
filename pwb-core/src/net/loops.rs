@@ -31,6 +31,7 @@ use super::onion_transport::{
 };
 use super::punch::PunchTrust;
 use super::return_keys::{ReturnKeys, ReturnRegistry};
+use super::return_proof::{self, HeldRequest, Proof, ReturnProofs};
 use super::stream::{client_accepts, gateway_accepts, is_stream_addr, StreamFrame, StreamHub};
 
 /// Application-level listener for inbound, already-authenticated messages.
@@ -285,6 +286,8 @@ pub(super) struct InboundState {
     pub onion_request_subscribers: OnionRequestSubscribers,
     pub return_keys: Arc<Mutex<ReturnKeys>>,
     pub return_registry: Mutex<ReturnRegistry>,
+    /// Which source addresses have shown they receive what is sent there.
+    pub return_proofs: Mutex<ReturnProofs>,
     pub relay_subscribers: RelaySubscribers,
     pub rendezvous_subscribers: RendezvousSubscribers,
     pub outgoing_tx: mpsc::Sender<OutgoingDatagram>,
@@ -801,8 +804,19 @@ fn handle_datagram(
         }
         if let Some((sender, nonce)) = decode_punch_probe(buf) {
             if sender != state.local_key {
-                let reply = encode_punch_probe(&state.local_keypair, nonce);
-                let _ = state.outgoing_tx.try_send((from, reply));
+                if nonce == return_proof::reply_nonce(&state.local_key, from) {
+                    let held = state
+                        .return_proofs
+                        .lock()
+                        .unwrap()
+                        .echo(from, Instant::now());
+                    for request in held {
+                        deliver_request(state, request);
+                    }
+                } else if !return_proof::is_own_nonce(&state.local_key, nonce) {
+                    let reply = encode_punch_probe(&state.local_keypair, nonce);
+                    let _ = state.outgoing_tx.try_send((from, reply));
+                }
                 if let Some(waiter) = state.punch_waiters.lock().unwrap().get(&sender).cloned() {
                     let _ = waiter.try_send(from);
                 }
@@ -1098,7 +1112,7 @@ fn handle_datagram(
             return_key,
             ttl_secs,
         } => {
-            register_return_key(state, &message.sender, message.from, return_key, ttl_secs);
+            prove_then_register(state, &message.sender, message.from, return_key, ttl_secs);
             return;
         }
         NetworkMessage::ReturnKeyAck {
@@ -1110,6 +1124,17 @@ fn handle_datagram(
                 let _ = waiter.try_send(accepted);
             }
             return;
+        }
+        NetworkMessage::Pong { nonce } => {
+            let held = state.return_proofs.lock().unwrap().pong(
+                message.sender,
+                message.from,
+                nonce,
+                Instant::now(),
+            );
+            for (return_key, ttl_secs) in held {
+                register_return_key(state, &message.sender, message.from, return_key, ttl_secs);
+            }
         }
         _ => {}
     }
@@ -1196,6 +1221,57 @@ fn register_peer_at(state: &InboundState, sender: &PublicKey, from: SocketAddr, 
     }
 }
 
+/// Register a return key once its owner has answered at that address; until
+/// then, ask it to.
+fn prove_then_register(
+    state: &InboundState,
+    owner: &PublicKey,
+    addr: SocketAddr,
+    return_key: [u8; 32],
+    ttl_secs: u16,
+) {
+    let proof = state.return_proofs.lock().unwrap().return_key(
+        *owner,
+        addr,
+        (return_key, ttl_secs),
+        Instant::now(),
+    );
+    match proof {
+        Proof::Proven(_) => register_return_key(state, owner, addr, return_key, ttl_secs),
+        Proof::Held(Some(nonce)) => {
+            send_to_address(state, owner, addr, &NetworkMessage::Ping { nonce })
+        }
+        Proof::Held(None) => {}
+    }
+}
+
+/// Sign, encrypt, and queue one engine message for `peer` at `addr`.
+fn send_to_address(
+    state: &InboundState,
+    peer: &PublicKey,
+    addr: SocketAddr,
+    message: &NetworkMessage,
+) {
+    let Some(recipient) = DhPublicKey::from_ed25519(peer) else {
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(message) else {
+        return;
+    };
+    let Ok(datagrams) = envelope::encode_for(
+        &state.local_keypair,
+        &recipient,
+        state.seq.fetch_add(1, Ordering::Relaxed),
+        unix_time(),
+        &bytes,
+    ) else {
+        return;
+    };
+    for datagram in datagrams {
+        let _ = state.outgoing_tx.try_send((addr, datagram));
+    }
+}
+
 /// Record a peer's one-time return key and tell it whether that worked.
 fn register_return_key(
     state: &InboundState,
@@ -1216,24 +1292,7 @@ fn register_return_key(
         return_key,
         accepted,
     };
-    let Some(recipient) = DhPublicKey::from_ed25519(owner) else {
-        return;
-    };
-    let Ok(bytes) = serde_json::to_vec(&ack) else {
-        return;
-    };
-    let Ok(datagrams) = envelope::encode_for(
-        &state.local_keypair,
-        &recipient,
-        state.seq.fetch_add(1, Ordering::Relaxed),
-        unix_time(),
-        &bytes,
-    ) else {
-        return;
-    };
-    for datagram in datagrams {
-        let _ = state.outgoing_tx.try_send((addr, datagram));
-    }
+    send_to_address(state, owner, addr, &ack);
 }
 
 /// Try a cell that is not for this node's long-term key against the one-time
@@ -1405,17 +1464,43 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
                 return_path,
                 message: message.clone(),
             };
-            try_deliver(
-                &mut state.onion_request_subscribers.lock().unwrap(),
-                request,
+            // A request expecting a (large) answer waits until that hop shows
+            // it can be reached, because a UDP source can be forged.
+            if request.return_path.is_none() {
+                deliver_request(state, (request, message));
+                return;
+            }
+            let proof = state.return_proofs.lock().unwrap().request(
+                from,
+                (request, message),
+                Instant::now(),
             );
-            // Legacy listener: originator and message only.
-            try_deliver(
-                &mut state.onion_subscribers.lock().unwrap(),
-                (decoded.sender, message),
-            );
+            match proof {
+                Proof::Proven(held) => deliver_request(state, held),
+                Proof::Held(Some(nonce)) => {
+                    let probe = encode_punch_probe(&state.local_keypair, nonce);
+                    for _ in 0..2 {
+                        let _ = state.outgoing_tx.try_send((from, probe.clone()));
+                    }
+                }
+                Proof::Held(None) => {}
+            }
         }
     }
+}
+
+/// Hand an onion request to the application.
+fn deliver_request(state: &InboundState, (request, message): HeldRequest) {
+    let sender = request.sender;
+    try_deliver(
+        &mut state.onion_request_subscribers.lock().unwrap(),
+        request,
+    );
+    // Legacy listener: originator and message only.
+    try_deliver(
+        &mut state.onion_subscribers.lock().unwrap(),
+        (sender, message),
+    );
 }
 
 /// Deliver one message to every live subscriber.
@@ -1828,7 +1913,17 @@ async fn process_message(
             if !peer_table.lock().unwrap().contains_key(&from) {
                 return;
             }
-            let probe = encode_punch_probe(&config.keypair, rand::random());
+            if !punch_trust
+                .lock()
+                .unwrap()
+                .allow_probe(from_addr.ip(), Instant::now())
+            {
+                return;
+            }
+            let probe = encode_punch_probe(
+                &config.keypair,
+                return_proof::punch_nonce(&config.keypair.public),
+            );
             for _ in 0..3 {
                 let _ = outgoing_tx.try_send((from_addr, probe.clone()));
             }
@@ -2269,6 +2364,7 @@ mod tests {
             onion_subscribers: Arc::new(Mutex::new(Vec::new())),
             onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
             return_keys: Arc::default(),
+            return_proofs: Mutex::new(ReturnProofs::new(Keypair::generate().public)),
             return_registry: Mutex::default(),
             relay_subscribers: Arc::new(Mutex::new(vec![relay_tx])),
             rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),

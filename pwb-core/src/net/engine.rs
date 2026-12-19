@@ -31,7 +31,8 @@ use super::onion_transport::{
 };
 use super::private::{self, Link, LinkContext, PrivateConfig, PrivateError};
 use super::punch::PunchTrust;
-use super::return_keys::{PendingReturn, ReturnKeys, MAX_RETURN_KEY_TTL};
+use super::return_keys::{EntryPolicy, PendingReturn, ReturnKeys, MAX_RETURN_KEY_TTL};
+use super::return_proof::ReturnProofs;
 use super::socks5;
 use super::stream::{self, is_stream_addr, StreamFrame, StreamHub};
 
@@ -278,6 +279,8 @@ pub struct NodeEngine {
     return_keys: Arc<Mutex<ReturnKeys>>,
     /// Which rendezvous peers may make this node send punch probes.
     punch_trust: Arc<Mutex<PunchTrust>>,
+    /// Which relay to enter circuits through.
+    entry_policy: Arc<Mutex<EntryPolicy>>,
     /// Listeners for relayed onion cells (relay-credit accounting).
     relay_subscribers: loops::RelaySubscribers,
     /// Listeners for rendezvous work (seed-credit accounting).
@@ -352,6 +355,7 @@ impl NodeEngine {
             onion_request_subscribers: Arc::new(Mutex::new(Vec::new())),
             return_keys: Arc::new(Mutex::new(ReturnKeys::default())),
             punch_trust: Arc::new(Mutex::new(PunchTrust::default())),
+            entry_policy: Arc::default(),
             relay_subscribers: Arc::new(Mutex::new(Vec::new())),
             rendezvous_subscribers: Arc::new(Mutex::new(Vec::new())),
             running: Arc::new(Mutex::new(false)),
@@ -719,6 +723,7 @@ impl NodeEngine {
                     onion_request_subscribers,
                     return_keys,
                     return_registry: Mutex::new(Default::default()),
+                    return_proofs: Mutex::new(ReturnProofs::new(local_key)),
                     relay_subscribers,
                     rendezvous_subscribers,
                     outgoing_tx: onion_outgoing,
@@ -1560,7 +1565,7 @@ impl NodeEngine {
         // under load. Same request_id, so a late reply to an earlier attempt
         // still resolves the wait.
         let mut attempt = 0u32;
-        let mut candidate = path.to_vec();
+        let mut candidate = self.guarded_path(path);
         let mut tried: Vec<DhPublicKey> = Vec::new();
         // The last circuit whose return key was acknowledged.
         let mut circuit: Option<(Vec<DhPublicKey>, SocketAddr, OnionReturnPath)> = None;
@@ -1572,6 +1577,7 @@ impl NodeEngine {
                 Ok((addr, return_path)) => circuit = Some((candidate.clone(), addr, return_path)),
                 Err(error) => {
                     self.record_onion_failure(&candidate[..1]);
+                    self.entry_policy.lock().unwrap().failed(&candidate[0]);
                     tried.push(candidate[0]);
                     if tried.len() < MAX_ENTRY_ATTEMPTS && tokio::time::Instant::now() < deadline {
                         if let Some(alternate) = self.failover_path(path, &tried) {
@@ -1626,6 +1632,7 @@ impl NodeEngine {
                         return Err(NetworkError::Timeout);
                     }
                     attempt += 1;
+                    self.entry_policy.lock().unwrap().failed(&active_path[0]);
                     tried.push(active_path[0]);
                     candidate = self
                         .failover_path(path, &tried)
@@ -1721,10 +1728,11 @@ impl NodeEngine {
             .collect();
         // Prefer a relay outside the path; a swarm with none to spare can
         // still move a middle relay to the front.
+        let now = Instant::now();
+        let policy = self.entry_policy.lock().unwrap();
         let entry = *relays
             .iter()
-            .find(|dh| !original.contains(dh))
-            .or_else(|| relays.first())?;
+            .min_by_key(|dh| (policy.is_exit(dh, now), original.contains(dh)))?;
         let mut alternate = original.to_vec();
         match alternate.iter().position(|hop| *hop == entry) {
             Some(index) => alternate.swap(0, index),
@@ -1778,8 +1786,9 @@ impl NodeEngine {
         if crate::onion::validate_path(&return_hops).is_err() {
             return Err(NetworkError::InvalidMessage);
         }
+        let exit_addr = path.last().and_then(|exit| self.onion_address(exit));
         Ok(OnionReturnPath {
-            first_hop,
+            first_hop: disclosed_first_hop(first_hop, exit_addr),
             path: return_hops,
         })
     }
@@ -2207,7 +2216,6 @@ impl NodeEngine {
                 // NAT mapping, so do not require address equality.
                 Ok(Some((_from, NetworkMessage::Pong { nonce: echoed }))) if echoed == nonce => {
                     self.metrics.record_peer_dial(true);
-                    self.punch_trust.lock().unwrap().dialled(pubkey);
                     self.reliability
                         .lock()
                         .unwrap()
@@ -2256,7 +2264,7 @@ impl NodeEngine {
             let trust = self.punch_trust.lock().unwrap();
             let routes = self.relay_routes.lock().unwrap();
             let chosen = |key: &PublicKey| {
-                trust.has_dialled(key)
+                trust.is_chosen(key)
                     || self
                         .config
                         .bootstrap_peers
@@ -2271,6 +2279,42 @@ impl NodeEngine {
         }
         .ok_or_else(|| NetworkError::PeerNotFound("no rendezvous peer".to_string()))?;
         self.hole_punch_via(rendezvous, target, timeout).await
+    }
+
+    /// Honour hole-punch signals from `rendezvous`, as for a configured
+    /// bootstrap peer. Only call this for a peer the operator chose: it can
+    /// make this node send probes to addresses it names.
+    pub fn trust_rendezvous(&self, rendezvous: PublicKey) {
+        self.punch_trust.lock().unwrap().choose(rendezvous);
+    }
+
+    /// Name the exits of a fan-out before starting it, so that none of them is
+    /// used as an entry relay. An entry learns this node's identity, and an
+    /// exit that was also an entry could match it to a request by timing.
+    pub fn reserve_onion_exits(&self, exits: &[PublicKey]) {
+        let now = Instant::now();
+        let mut policy = self.entry_policy.lock().unwrap();
+        for exit in exits.iter().filter_map(DhPublicKey::from_ed25519) {
+            policy.exit(exit, now);
+        }
+    }
+
+    /// `path` with its entry replaced by one that is no recent exit, reusing
+    /// the current entry so that few relays learn this node's identity. The
+    /// exit never changes; a swarm with no relay to spare keeps `path`.
+    fn guarded_path(&self, path: &[DhPublicKey]) -> Vec<DhPublicKey> {
+        let relays: Vec<DhPublicKey> = self
+            .ranked_direct_keys()
+            .iter()
+            .filter_map(DhPublicKey::from_ed25519)
+            .collect();
+        let now = Instant::now();
+        let mut policy = self.entry_policy.lock().unwrap();
+        let guarded = policy.apply(path, &relays, now);
+        if let Some(exit) = path.last() {
+            policy.exit(*exit, now);
+        }
+        guarded
     }
 
     /// [`Self::hole_punch`] with an explicitly chosen rendezvous peer.
@@ -2296,7 +2340,10 @@ impl NodeEngine {
             .asked(rendezvous, target, Instant::now());
         let _ = self.send_to(&rendezvous, NetworkMessage::PunchRequest { target });
 
-        let probe = crate::net::encode_punch_probe(&self.config.keypair, rand::random());
+        let probe = crate::net::encode_punch_probe(
+            &self.config.keypair,
+            super::return_proof::punch_nonce(&self.config.keypair.public),
+        );
         let known_addr = self.get_peer(&target).map(|peer| peer.address);
         let deadline = tokio::time::Instant::now() + timeout;
         let mut result = Err(NetworkError::Timeout);
@@ -2561,6 +2608,29 @@ pub async fn peer_exchange_loop(engine: NodeEngine, sender_pubkey: PublicKey, in
     }
 }
 
+/// The first return relay's address as written into a request. Current exits
+/// ignore it but older ones reply to it, so it is blanked only when it names a
+/// local network that the exit, on a public address, could not reach anyway.
+fn disclosed_first_hop(hop: SocketAddr, exit: Option<SocketAddr>) -> SocketAddr {
+    let is_local = |addr: SocketAddr| match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                // Unique local (fc00::/7) and link local (fe80::/10).
+                || ip.segments()[0] & 0xfe00 == 0xfc00
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+        }
+    };
+    if is_local(hop) && exit.is_some_and(|exit| !is_local(exit)) {
+        NO_ADDRESS
+    } else {
+        hop
+    }
+}
+
 /// Probe the OS routing table to find a routable local IP address for `addr`.
 ///
 /// Connecting a UDP socket to a public address (without sending anything)
@@ -2641,6 +2711,7 @@ impl Clone for NodeEngine {
             onion_request_subscribers: Arc::clone(&self.onion_request_subscribers),
             return_keys: Arc::clone(&self.return_keys),
             punch_trust: Arc::clone(&self.punch_trust),
+            entry_policy: Arc::clone(&self.entry_policy),
             relay_subscribers: Arc::clone(&self.relay_subscribers),
             rendezvous_subscribers: Arc::clone(&self.rendezvous_subscribers),
             running: Arc::clone(&self.running),
@@ -2660,5 +2731,24 @@ impl Clone for NodeEngine {
             private: self.private.clone(),
             stream_tasks: Arc::clone(&self.stream_tasks),
         }
+    }
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_first_hop_is_blanked_only_for_a_public_exit() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let public = Some(at("203.0.113.5:1"));
+        for local in ["127.0.0.1:9", "192.168.1.2:9", "[fd00::1]:9", "[fe80::1]:9"] {
+            assert_eq!(disclosed_first_hop(at(local), public), NO_ADDRESS);
+            // An older exit on the same network still needs it.
+            let lan = Some(at("10.0.0.3:1"));
+            assert_eq!(disclosed_first_hop(at(local), lan), at(local));
+        }
+        let hop = at("198.51.100.1:9");
+        assert_eq!(disclosed_first_hop(hop, public), hop);
     }
 }

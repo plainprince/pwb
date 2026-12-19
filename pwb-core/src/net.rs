@@ -40,6 +40,7 @@ mod private;
 mod punch;
 pub mod reliability;
 mod return_keys;
+mod return_proof;
 pub mod socks5;
 mod stream;
 pub use reliability::{PendingSend, ReliabilityTracker};
