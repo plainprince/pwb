@@ -94,14 +94,10 @@ fn test_detached_nodes() {
 #[cfg(not(feature = "permissive-cors"))]
 #[test]
 fn test_cors_validate() {
-    assert!(cors_validate("file:///x/y.pwb", &[]).is_ok());
-    assert!(cors_validate("/relative/path", &[]).is_ok());
-    assert!(cors_validate("https://api.example.com/x", &[]).is_err());
-    assert!(cors_validate(
-        "https://api.example.com/x",
-        &[("access-control-allow-origin".to_string(), "*".to_string())]
-    )
-    .is_ok());
+    let header = |v: &str| [("Access-Control-Allow-Origin".to_string(), v.to_string())];
+    assert!(cors_validate(&[]).is_err());
+    assert!(cors_validate(&header("https://example.com")).is_err());
+    assert!(cors_validate(&header("*")).is_ok());
 }
 
 #[test]
@@ -220,33 +216,6 @@ fn test_local_storage_persists_through_storage_path() {
     assert_eq!(storage_op(&state4, "local", "key", "not-a-number", ""), "");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(not(feature = "permissive-cors"))]
-#[test]
-fn test_cors_validate_direct() {
-    // Local/file URLs are always allowed.
-    assert!(cors_validate("file:///x/y.pwb", &[]).is_ok());
-    assert!(cors_validate("/relative/path", &[]).is_ok());
-    assert!(cors_validate("welcome.pwb", &[]).is_ok());
-    // Remote URLs need an explicit ACAO:* header.
-    assert!(cors_validate("https://api.example.com/x", &[]).is_err());
-    assert!(cors_validate(
-        "https://api.example.com/x",
-        &[("Access-Control-Allow-Origin".to_string(), "*".to_string())]
-    )
-    .is_ok());
-    assert!(
-        cors_validate(
-            "https://api.example.com/x",
-            &[(
-                "access-control-allow-origin".to_string(),
-                "self".to_string()
-            )]
-        )
-        .is_err(),
-        "only the wildcard origin passes"
-    );
 }
 
 #[cfg(not(target_os = "macos"))]

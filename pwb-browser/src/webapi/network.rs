@@ -1,11 +1,81 @@
 //! Background network operations: `fetch` (ureq) and `WebSocket` (tungstenite).
+//!
+//! Page scripts can call the underlying bindings directly, so every rule on
+//! what a page may send, and where, is enforced here and in
+//! [`egress`](crate::webapi::egress), not in the JS wrappers.
 
+use crate::webapi::egress::NetPolicy;
 use crate::webapi::state::{
     next_op_id, AsyncEvent, FetchResponse, WebApiState, WsEvent, WsOutbound,
 };
 use std::collections::{HashMap, VecDeque};
+use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::Duration;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::header::{HeaderValue, ORIGIN};
+use tungstenite::stream::MaybeTlsStream;
+use url::Url;
+
+/// What scripts see for any network failure. Blocked address, unknown name
+/// and unreachable host must look alike, or pages could probe the local
+/// network; the detail goes to stderr.
+const NETWORK_ERROR: &str = "NetworkError: request failed";
+
+/// How long a WebSocket server may take to answer the handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn network_error(detail: impl std::fmt::Display) -> String {
+    eprintln!("page network request failed: {detail}");
+    NETWORK_ERROR.to_string()
+}
+
+/// Parse a page-supplied URL and require one of `schemes`.
+fn parse_url(url: &str, schemes: [&str; 2]) -> Result<Url, String> {
+    let parsed = Url::parse(url).map_err(network_error)?;
+    if !schemes.contains(&parsed.scheme()) {
+        return Err(network_error(format!(
+            "only {} and {} URLs are allowed, not {}:",
+            schemes[0],
+            schemes[1],
+            parsed.scheme()
+        )));
+    }
+    Ok(parsed)
+}
+
+const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+/// Headers that belong to the browser; page-supplied values are dropped.
+fn is_forbidden_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "host"
+            | "origin"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "cookie"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "expect"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+}
+
+/// A header name must be an RFC 9110 token and a value printable ASCII or tab.
+fn is_valid_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+}
 
 // ---------------------------------------------------------------------------
 // fetch
@@ -22,8 +92,9 @@ pub fn spawn_fetch(
     body: String,
 ) {
     let queue = state.async_queue.clone();
+    let policy = state.net_policy.clone();
     std::thread::spawn(move || {
-        let result = perform_fetch(&url, &method, &headers, &body);
+        let result = perform_fetch(&policy, &url, &method, &headers, &body);
         queue
             .lock()
             .unwrap()
@@ -32,20 +103,39 @@ pub fn spawn_fetch(
 }
 
 fn perform_fetch(
+    policy: &NetPolicy,
     url: &str,
     method: &str,
     headers: &[(String, String)],
     body: &str,
 ) -> Result<FetchResponse, String> {
-    let mut req = ureq::request(method, url);
-    for (k, v) in headers {
-        req = req.set(k, v);
+    let target = parse_url(url, ["http", "https"])?;
+    let method = method.to_ascii_uppercase();
+    if !METHODS.contains(&method.as_str()) {
+        return Err("TypeError: unsupported request method".to_string());
     }
-    let resp = match method {
+    let mut req = policy.agent().request_url(&method, &target);
+    for (k, v) in headers {
+        if !is_valid_header(k, v) {
+            return Err("TypeError: invalid request header".to_string());
+        }
+        if !is_forbidden_header(k) {
+            req = req.set(k, v);
+        }
+    }
+    // A page is a local bundle with no web origin of its own.
+    req = req.set("Origin", "null");
+    let resp = match method.as_str() {
         "GET" | "HEAD" => req.call(),
         _ => req.send_string(body),
     };
-    let resp = resp.map_err(|e| e.to_string())?;
+    // 4xx/5xx reject the promise, but only tell the script the status if the
+    // response is readable at all.
+    let (resp, failed) = match resp {
+        Ok(resp) => (resp, false),
+        Err(ureq::Error::Status(_, resp)) => (resp, true),
+        Err(e) => return Err(network_error(e)),
+    };
     let status = resp.status();
     let status_text = resp.status_text().to_string();
     let mut out_headers = Vec::new();
@@ -57,8 +147,11 @@ fn perform_fetch(
     // CORS is enforced unless the build explicitly opts out for local
     // development (`--features permissive-cors`).
     #[cfg(not(feature = "permissive-cors"))]
-    cors_validate(url, &out_headers)?;
-    let body = resp.into_string().map_err(|e| e.to_string())?.into_bytes();
+    cors_validate(&out_headers)?;
+    if failed {
+        return Err(format!("{url}: status code {status}"));
+    }
+    let body = resp.into_string().map_err(network_error)?.into_bytes();
     Ok(FetchResponse {
         status,
         status_text,
@@ -68,16 +161,12 @@ fn perform_fetch(
     })
 }
 
-/// CORS check. The page is a local bundle, so `file:`/relative URLs are
-/// always same-origin; any http(s) request is treated as cross-origin and must
-/// be blessed by the response's `Access-Control-Allow-Origin: *` header.
-/// Build with `--features permissive-cors` to disable the check during local
-/// development.
+/// CORS check. A page is a local bundle, so every http(s) request is
+/// cross-origin and must be blessed by the response's
+/// `Access-Control-Allow-Origin: *` header. Build with
+/// `--features permissive-cors` to disable the check during local development.
 #[cfg(not(feature = "permissive-cors"))]
-pub(super) fn cors_validate(url: &str, headers: &[(String, String)]) -> Result<(), String> {
-    if url.starts_with("file:") || !url.contains("://") {
-        return Ok(());
-    }
+pub(super) fn cors_validate(headers: &[(String, String)]) -> Result<(), String> {
     let allowed = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
@@ -105,13 +194,14 @@ pub fn ws_open(state: &WebApiState, url: &str) -> u64 {
     let url = url.to_string();
     let queue = state.async_queue.clone();
     let outbound = state.ws_outbound.clone();
+    let policy = state.net_policy.clone();
     std::thread::spawn(move || {
-        let mut ws = match tungstenite::connect(&url) {
-            Ok((ws, _)) => ws,
+        let mut ws = match ws_connect(&policy, &url) {
+            Ok(ws) => ws,
             Err(e) => {
                 queue.lock().unwrap().push_back(AsyncEvent::Ws {
                     id,
-                    event: WsEvent::Error(e.to_string()),
+                    event: WsEvent::Error(e),
                 });
                 queue.lock().unwrap().push_back(AsyncEvent::Ws {
                     id,
@@ -164,7 +254,7 @@ pub fn ws_open(state: &WebApiState, url: &str) -> u64 {
                 Err(e) => {
                     queue.lock().unwrap().push_back(AsyncEvent::Ws {
                         id,
-                        event: WsEvent::Error(e.to_string()),
+                        event: WsEvent::Error(network_error(e)),
                     });
                     queue.lock().unwrap().push_back(AsyncEvent::Ws {
                         id,
@@ -176,6 +266,44 @@ pub fn ws_open(state: &WebApiState, url: &str) -> u64 {
         }
     });
     id
+}
+
+/// Connect and perform the handshake. The socket is dialled here, through the
+/// address policy, and handed to tungstenite, which therefore neither
+/// resolves names nor follows redirects itself.
+fn ws_connect(
+    policy: &NetPolicy,
+    url: &str,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let mut target = parse_url(url, ["ws", "wss"])?;
+    // Credentials in the URL would end up in the `Host` header.
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(network_error("WebSocket URL must not contain credentials"));
+    }
+    target.set_fragment(None);
+    let (Some(host), Some(port)) = (target.host_str(), target.port_or_known_default()) else {
+        return Err(network_error("WebSocket URL has no host"));
+    };
+    let mut request = target
+        .as_str()
+        .into_client_request()
+        .map_err(network_error)?;
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("null"));
+
+    let stream = policy.dial(host, port).map_err(network_error)?;
+    stream.set_nodelay(true).map_err(network_error)?;
+    stream
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .map_err(network_error)?;
+    stream
+        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        .map_err(network_error)?;
+    let socket = stream.try_clone().map_err(network_error)?;
+    let (ws, _) = tungstenite::client_tls(request, stream).map_err(network_error)?;
+    socket.set_write_timeout(None).map_err(network_error)?;
+    Ok(ws)
 }
 
 /// Drain the connection's outbound queue; returns `true` when a `close()` was
@@ -201,7 +329,7 @@ fn drain_outbound(
                 if let Err(e) = ws.send(tungstenite::Message::Text(data)) {
                     queue.lock().unwrap().push_back(AsyncEvent::Ws {
                         id,
-                        event: WsEvent::Error(e.to_string()),
+                        event: WsEvent::Error(network_error(e)),
                     });
                 }
             }
@@ -266,12 +394,25 @@ pub fn ws_close(state: &WebApiState, id: u64) {
 mod tests {
     use super::perform_fetch;
     use super::{drain_outbound, spawn_fetch, ws_close, ws_open, ws_send};
+    use crate::webapi::egress::NetPolicy;
     use crate::webapi::state::{drain_async, AsyncEvent, WebApiState, WsEvent, WsOutbound};
     use std::collections::{HashMap, VecDeque};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    /// The default policy plus the loopback fixture at `addr`.
+    fn state_for(addr: std::net::SocketAddr) -> WebApiState {
+        let mut state = WebApiState::new();
+        state.net_policy = NetPolicy::exempting(&[addr]);
+        state
+    }
+
+    fn get(addr: std::net::SocketAddr) -> Result<super::FetchResponse, String> {
+        let policy = NetPolicy::exempting(&[addr]);
+        perform_fetch(&policy, &format!("http://{addr}/data"), "GET", &[], "")
+    }
 
     /// Serve one HTTP response and return the bound address.
     fn serve_once(extra_headers: &'static str) -> std::net::SocketAddr {
@@ -327,7 +468,7 @@ mod tests {
     #[test]
     fn default_build_blocks_cross_origin_response_without_cors() {
         let addr = serve_once("");
-        let error = match perform_fetch(&format!("http://{addr}/data"), "GET", &[], "") {
+        let error = match get(addr) {
             Ok(_) => panic!("a missing Access-Control-Allow-Origin must be rejected"),
             Err(error) => error,
         };
@@ -337,8 +478,7 @@ mod tests {
     #[test]
     fn default_build_allows_a_blessed_cross_origin_response() {
         let addr = serve_once("Access-Control-Allow-Origin: *\r\n");
-        let response = perform_fetch(&format!("http://{addr}/data"), "GET", &[], "")
-            .expect("ACAO:* allows the response");
+        let response = get(addr).expect("ACAO:* allows the response");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"ok");
     }
@@ -346,7 +486,7 @@ mod tests {
     #[test]
     fn spawn_fetch_delivers_its_result_to_the_session_queue() {
         let addr = serve_once("Access-Control-Allow-Origin: *\r\n");
-        let state = WebApiState::new();
+        let state = state_for(addr);
         spawn_fetch(
             &state,
             42,
@@ -455,7 +595,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap()
         };
-        let state = WebApiState::new();
+        let state = state_for(addr);
         let id = ws_open(&state, &format!("ws://{addr}/"));
         let events = wait_for_events(&state, |ev| {
             ev.iter()
@@ -501,7 +641,7 @@ mod tests {
             let _ = tx.send("done".to_string());
         });
 
-        let state = WebApiState::new();
+        let state = state_for(addr);
         let id = ws_open(&state, &format!("ws://{addr}/"));
         let open_events = wait_for_events(&state, |ev| {
             ev.iter()

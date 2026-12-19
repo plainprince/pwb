@@ -127,7 +127,9 @@ impl DomHandle {
         // queues, session storage, and detached nodes. Background threads that
         // still hold a clone deliver into the old queue, which the new page
         // never drains.
+        let net_policy = self.web.net_policy.clone();
         self.web = WebApiState::new();
+        self.web.net_policy = net_policy;
     }
 
     pub fn new(dom: Dom) -> Self {

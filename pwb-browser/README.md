@@ -69,14 +69,26 @@ btn2.addEventHandler("contextmenu", function(evt) {
 
 The page script (and devtools) get these globals, backed by Rust:
 
-- `fetch(url, {method, headers, body})` — async HTTP on a background thread; returns a Promise with `ok`, `status`, `statusText`, `headers`, `text()`, `json()`, `arrayBuffer()`. CORS is enforced by default: cross-origin http(s) responses must send `Access-Control-Allow-Origin: *` (same-origin file/relative requests are always allowed). Build with `--features permissive-cors` to opt out for local development.
+- `fetch(url, {method, headers, body})` — async HTTP on a background thread; returns a Promise with `ok`, `status`, `statusText`, `headers`, `text()`, `json()`, `arrayBuffer()`. Only absolute `http:`/`https:` URLs. CORS is enforced by default: a page has no web origin, so every response must send `Access-Control-Allow-Origin: *`. Build with `--features permissive-cors` to opt out for local development (this does not lift the address rules below). See "What pages may connect to".
 - `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` — driven by the winit event loop.
 - `localStorage` / `sessionStorage` — `getItem`/`setItem`/`removeItem`/`clear`/`key`/`length`. `localStorage` persists per bundle to `~/.pwb/<bundle-hash>.json` (override with `PWB_STORAGE_DIR`).
 - `alert` / `confirm` / `prompt` — native dialogs on macOS (NSAlert), Linux (zenity/kdialog/yad via `tinyfiledialogs`), and Windows (task dialogs), with console fallbacks when no GUI backend is available (`PWB_HEADLESS` forces the fallback). Right-click menus are native on macOS and Windows, and painted in-window on Linux.
 - `crypto.getRandomValues()` / `crypto.randomUUID()` and `btoa` / `atob` (Latin-1 binary strings).
 - `performance.now()` — monotonic milliseconds.
 - DOM building: `document.createElement(tag)`, `el.appendChild` / `removeChild` / `remove`, `el.setAttribute` / `getAttribute` / `removeAttribute`, plus `document.body`.
-- `WebSocket(url)` — full-duplex over a background thread; `onopen` / `onmessage` / `onclose` / `onerror`, `send()`, `close()`, `readyState`.
+- `WebSocket(url)` — full-duplex over a background thread; `onopen` / `onmessage` / `onclose` / `onerror`, `send()`, `close()`, `readyState`. Only `ws:`/`wss:` URLs without credentials; redirects are not followed.
+
+### What pages may connect to
+
+`fetch` and `WebSocket` follow these rules. They are enforced in Rust, so calling the internal bindings does not avoid them.
+
+- Public addresses only. Loopback, private (`10/8`, `172.16/12`, `192.168/16`), carrier-grade NAT (`100.64/10`), link-local, unspecified, multicast and reserved IPv4 ranges are blocked. On IPv6 only global unicast (`2000::/3`) is allowed, without 6to4, Teredo and documentation ranges, so `::1`, unique-local, link-local, IPv4-mapped and NAT64 addresses are blocked too.
+- The check runs on the addresses a name resolves to, the connection goes to exactly those addresses, and each redirect hop of a `fetch` is checked again. There is no setting that turns it off, so pages cannot talk to servers on your machine or LAN; to develop against a local API, there is currently no option.
+- Every request carries `Origin: null`.
+- `fetch` methods: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Cookie`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Proxy-*` and `Sec-*` headers set by a page are dropped. A malformed header name or value rejects the request.
+- Scripts get the same `NetworkError: request failed` for a blocked address, an unknown name and a failed connection; the reason is printed to the browser's stderr.
+
+Limits: a LAN device or router reachable through a public address (a global IPv6 address on the LAN, or your own public IP) is not detected. On IPv6-only networks that use NAT64, IPv4-only sites cannot be reached from pages. System HTTP proxy settings are not used.
 
 ## Usage
 

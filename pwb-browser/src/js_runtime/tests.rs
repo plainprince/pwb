@@ -1,6 +1,7 @@
 use super::dom_utils::{find_node_by_id, find_node_by_selector};
 use super::*;
 use crate::dom::{Dom, DomNode};
+use crate::webapi::egress::NetPolicy;
 use pwb_core::spec::Tag;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -1325,7 +1326,8 @@ fn test_fetch_resolves_promise() {
         let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
     });
 
-    let handle = test_handle();
+    let mut handle = test_handle();
+    handle.web.net_policy = NetPolicy::exempting(&[([127, 0, 0, 1], port).into()]);
     let url = format!("http://127.0.0.1:{}/hello", port);
     // Surface the reason if the request fails, so a failure reports the
     // transport error instead of just the untouched button text.
@@ -1357,7 +1359,8 @@ fn test_fetch_rejects_on_connection_error() {
         }
     });
 
-    let handle = test_handle();
+    let mut handle = test_handle();
+    handle.web.net_policy = NetPolicy::exempting(&[([127, 0, 0, 1], port).into()]);
     let url = format!("http://127.0.0.1:{}/nothing", port);
     let script = format!(
             "fetch('{}').then(function(r) {{ __pwb_setText('#main-btn', 'resolved'); }}).catch(function(e) {{ __pwb_setText('#main-btn', 'rejected'); }});",
