@@ -1,8 +1,8 @@
 # PlainWeb gateway behind a Tor onion service. The gateway TCP port (7930) is
 # not published: the only way in from outside is the onion address.
 #
-# REQUIRES a pwb-node image with gateway mode. Images built before it ignore
-# --gateway-listen and run as an ordinary public node.
+# Needs a pwb-node image with gateway mode: always start it with --build. Older
+# images ignore --gateway-listen and run as an ordinary public node.
 name: pwb-gateway
 
 services:
@@ -25,7 +25,8 @@ services:
       - --gateway-listen
       - 172.31.214.2:7930
       # All onion clients arrive from the Tor container's one address, so the
-      # per-address limit (default 4) must equal the total client limit.
+      # per-address limit equals the total client limit. (Private-range
+      # sources are exempt from it anyway; this keeps that explicit.)
       - --gateway-max-per-ip
       - "256"
     networks:

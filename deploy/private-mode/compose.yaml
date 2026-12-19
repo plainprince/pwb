@@ -1,8 +1,9 @@
 # Private PlainWeb client: pwb-node has no route out except through Tor.
 #
-# REQUIRES a pwb-node image with private mode. Images built before it ignore
-# the unknown flags and start an ordinary PUBLIC node. The internal network
-# below still blocks its traffic, but it is not a private client.
+# Needs a pwb-node image with private mode: always start it with --build. Older
+# images ignore the unknown flags and start an ordinary PUBLIC node. The
+# internal network below still blocks its traffic, but it is not a private
+# client.
 name: pwb-private
 
 services:

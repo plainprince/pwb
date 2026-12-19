@@ -167,6 +167,10 @@ impl Drop for HealthServer {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &HealthState) -> std::io::Result<()> {
+    // Windows hands an accepted socket the listener's non-blocking mode: the
+    // first read would then fail whenever the request had not arrived yet, and
+    // closing with it unread resets the connection.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     // Read through the end of the headers instead of assuming the request
@@ -309,6 +313,14 @@ mod tests {
         let (status, body) = get(addr, "/health");
         assert_eq!(status, 503, "engine not started yet");
         assert!(body.contains("\"status\":\"degraded\""));
+
+        // A request that arrives after the connection was accepted is served.
+        let mut slow = TcpStream::connect(addr).expect("connect");
+        thread::sleep(Duration::from_millis(200));
+        write!(slow, "GET /nope HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        slow.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 
         let (status, body) = get(addr, "/status");
         assert_eq!(status, 200);

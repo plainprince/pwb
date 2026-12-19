@@ -94,7 +94,8 @@ pub(super) const HELP_STYLES: &str = r#"
 "#;
 
 /// Render `network.plain`: a live snapshot of this node's connectivity and
-/// the services it is currently running.
+/// the services it is currently running. A process in private mode (the
+/// [`pwb_core::net::egress`] latch is set) shows no address at all.
 #[allow(clippy::too_many_arguments)]
 pub fn render_network_page_bundle(
     identity: pwb_core::crypto::PublicKey,
@@ -106,10 +107,55 @@ pub fn render_network_page_bundle(
     claim_cost: u64,
     balance: u64,
 ) -> Bundle {
+    render(
+        identity,
+        network,
+        document_count,
+        term_count,
+        artifact_count,
+        domain_count,
+        claim_cost,
+        balance,
+        pwb_core::net::egress::direct_forbidden(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render(
+    identity: pwb_core::crypto::PublicKey,
+    network: &NetworkSnapshot,
+    document_count: usize,
+    term_count: usize,
+    artifact_count: usize,
+    domain_count: usize,
+    claim_cost: u64,
+    balance: u64,
+    private: bool,
+) -> Bundle {
     let title = format!("{} — Network Status", SystemDomain::Network.as_str());
     let addr = |value: Option<std::net::SocketAddr>| match value {
         Some(addr) => escape(&addr.to_string()),
         None => "not available".to_string(),
+    };
+
+    let connectivity = if private {
+        format!(
+            r##"<text class="net-row">Private mode: traffic goes only through a gateway, over a SOCKS5 proxy (normally Tor).</text>
+                    <text class="net-row">This node listens on no address. The gateway sees what you look up, linked to your private key.</text>
+                    <text class="net-row">Gateways connected: {}</text>"##,
+            network.peers.len()
+        )
+    } else {
+        format!(
+            r##"<text class="net-row">Listen address: {}</text>
+                    <text class="net-row">LAN discovery: {}</text>
+                    <text class="net-row">Public address (STUN): {}</text>
+                    <text class="net-row">Live peers: {}</text>"##,
+            addr(network.listen_addr),
+            addr(network.discovery_addr),
+            addr(network.public_addr),
+            network.peers.len()
+        )
     };
 
     let mut pml_markup = format!(
@@ -120,10 +166,7 @@ pub fn render_network_page_bundle(
                 <text class="net-info">This node: {identity}</text>
                 <view class="net-card">
                     <text class="net-heading">Connectivity</text>
-                    <text class="net-row">Listen address: {listen}</text>
-                    <text class="net-row">LAN discovery: {discovery}</text>
-                    <text class="net-row">Public address (STUN): {public}</text>
-                    <text class="net-row">Live peers: {peers}</text>
+                    {connectivity}
                 </view>
                 <view class="net-card">
                     <text class="net-heading">Local services</text>
@@ -135,13 +178,11 @@ pub fn render_network_page_bundle(
                     <text class="net-row">Spendable balance: {balance} credits</text>
                 </view>
                 <view class="net-card">
-                    <text class="net-heading">Peers</text>
+                    <text class="net-heading">{peers_heading}</text>
         "##,
         identity = identity,
-        listen = addr(network.listen_addr),
-        discovery = addr(network.discovery_addr),
-        public = addr(network.public_addr),
-        peers = network.peers.len(),
+        connectivity = connectivity,
+        peers_heading = if private { "Gateways" } else { "Peers" },
         documents = document_count,
         terms = term_count,
         artifacts = artifact_count,
@@ -150,7 +191,14 @@ pub fn render_network_page_bundle(
         balance = balance,
     );
 
-    if network.peers.is_empty() {
+    if private {
+        for (pubkey, _) in &network.peers {
+            pml_markup.push_str(&format!(
+                r##"<text class="net-peer">{}</text>"##,
+                short_hex(&pubkey.0, 8),
+            ));
+        }
+    } else if network.peers.is_empty() {
         pml_markup.push_str(
             r##"<text class="net-empty">No peers yet. LAN discovery or a connection link will populate this table.</text>"##,
         );
@@ -165,10 +213,12 @@ pub fn render_network_page_bundle(
     }
     pml_markup.push_str(r##"</view>"##);
 
-    pml_markup.push_str(
+    if !private {
+        pml_markup.push_str(
         r##"<text class="net-hint">Pair with another node using a connection link, or manage peers on</text>
                 <link class="net-link" href="nodes.plain">nodes.plain</link>"##,
-    );
+        );
+    }
     pml_markup.push_str(r##"</view></plain>"##);
 
     compile(title, &pml_markup, NETWORK_STYLES, None)
@@ -341,6 +391,26 @@ mod tests {
         assert!(text.contains("0707070707070707"), "peer key renders");
         assert!(text.contains("Indexed documents: 1"));
         assert!(text.contains("Indexed terms: 1"));
+    }
+
+    #[test]
+    fn network_page_in_private_mode_shows_no_address() {
+        let address: SocketAddr = "203.0.113.7:9000".parse().unwrap();
+        let snapshot = NetworkSnapshot {
+            listen_addr: Some(address),
+            discovery_addr: Some(address),
+            public_addr: Some(address),
+            peers: vec![(pwb_core::crypto::PublicKey([7u8; 32]), address)],
+        };
+        let identity = pwb_core::crypto::PublicKey([1u8; 32]);
+        let bundle = render(identity, &snapshot, 0, 0, 0, 0, 0, 0, true);
+
+        let text = format!("{:?}", bundle.root_node);
+        assert!(text.contains("Private mode"));
+        assert!(text.contains("0707070707070707"), "gateway key renders");
+        assert!(!text.contains("203.0.113.7"));
+        assert!(!text.contains("Listen address"));
+        assert!(!text.contains("nodes.plain"));
     }
 
     #[test]

@@ -1,10 +1,9 @@
 # Private mode with Docker
 
-**The pwb-node flags used here (`--private`, `--proxy`, `--gateway`,
-`--gateway-listen`, `--gateway-max-per-ip`) are not implemented yet.** Current
-images silently ignore unknown flags and run as an ordinary public node. Do not
-rely on these files for privacy until your image has private mode. The Tor image
-and the network isolation work now.
+**Build the image from a version with private mode (`--build` below).** Older
+images silently ignore `--private` and `--gateway-listen` and run as an ordinary
+public node. If you set `PWB_IMAGE`, check that the startup log says
+`PlainWeb node in private mode`.
 
 Needs Docker Engine 28 or newer. Run the commands from this directory.
 
@@ -38,6 +37,19 @@ docker compose run --rm pwb --chat <peer public key>
 ```
 
 Do not use `--entrypoint`: it drops the private flags.
+
+A one-off command uses the same identity as the running client, so stop that one
+first (`docker compose stop pwb`) before `--room` or `--chat`.
+
+`--search`, `--chat`, `--room` and `--status` are what a private node does.
+Options that need a direct connection (`--connect`, `--bootstrap`, `--listen`,
+`--host`, `--claim`, `--health-addr` and so on) are refused, as is any unknown
+option. The notices that `PWB_DATA` and `PWB_IDENTITY` are ignored are expected:
+the image sets them for public nodes, and the private profile is
+`/var/lib/pwb/.pwb/private`.
+
+If no gateway answers within about 95 seconds the node exits with an error, and
+`restart: unless-stopped` tries again.
 
 ## Check the isolation
 

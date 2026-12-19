@@ -4,11 +4,15 @@
 //! (sender loop, receiver loop, peer maintenance, and LAN discovery), and can
 //! connect to peers via `plain://nodes.plain?connect=<ip:port>/<pubkey>`
 //! links or scanned QR pairing payloads.
+//!
+//! `--private` is a separate start-up path ([`run_private`]): the node binds no
+//! socket and reaches the network only through a gateway behind a SOCKS5 proxy.
 
 use pwb_core::crypto::{ContentId, PublicKey};
 use pwb_core::net::{
-    peer_exchange_loop, prefer_family, resolve_bootstrap_peer, BootstrapPeer, NetworkMessage,
-    NodeConfig, NodeEngine,
+    egress, parse_private_cli, peer_exchange_loop, prefer_family, resolve_bootstrap_peer,
+    BootstrapPeer, GatewayLimits, NetworkMessage, NodeConfig, NodeEngine, PrivateProfile,
+    PrivateStartup, GATEWAY_CONNECT_TIMEOUT, NODE_CLI,
 };
 use pwb_core::onion::CoverConfig;
 use pwb_core::wire::Bundle;
@@ -28,7 +32,7 @@ use pwb_node::wallet::{self, Wallet};
 use pwb_web::parse::parse_site_directory;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +60,282 @@ fn parse_public_key(hex: &str) -> Option<PublicKey> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
     Some(PublicKey(key))
+}
+
+/// Post stdin lines to `peer` from a blocking task until stdin closes.
+fn spawn_chat_repl(
+    chat: Arc<pwb_node::chat::ChatService>,
+    peer: PublicKey,
+    route: pwb_node::chat::ChatRoute,
+) {
+    println!(
+        "[Chat] REPL with {} (via {}) — type a message, Ctrl-D to stop",
+        peer.to_hex(),
+        match route {
+            pwb_node::chat::ChatRoute::Direct => "direct",
+            pwb_node::chat::ChatRoute::Onion => "onion",
+            pwb_node::chat::ChatRoute::Auto => "auto",
+        }
+    );
+    tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Failures are recorded on the service (and shown by the page);
+            // echo them here too, since a headless operator has no page to
+            // look at.
+            if let Err(error) = chat.send_via(&peer, line, route) {
+                eprintln!("[Chat] {error}");
+            }
+        }
+        println!("[Chat] Chat input closed; the node keeps running until Ctrl+C.");
+    });
+}
+
+/// Join `room` and post stdin lines to it from a blocking task.
+fn spawn_room_repl(rooms: Arc<pwb_node::room::RoomService>, room: String) {
+    if let Err(error) = rooms.join(&room) {
+        eprintln!("[Room] {error}");
+        return;
+    }
+    println!("[Room] REPL in {room} — type a message, Ctrl-D to stop");
+    tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // As for chat: there is no page to show the failure on.
+            if let Err(error) = rooms.post(&room, line) {
+                eprintln!("[Room] {error}");
+            }
+        }
+        println!("[Room] Room input closed; the node keeps running until Ctrl+C.");
+    });
+}
+
+/// Run one `--search`: print what the swarm returned and fetch the top hit.
+async fn run_search(federation: &DistributedSearch, query: &str) {
+    println!("\n[Search] Querying the swarm for '{}'…", query);
+    let report = federation.query_report(query).await;
+    let partial = report.partial();
+    let answered = report.shards_answered;
+    let expected = report.shards_expected;
+    let results = report.results;
+    if results.is_empty() {
+        println!("  No results from shards.");
+    } else {
+        for (idx, result) in results.iter().enumerate() {
+            println!(
+                "  #{}: \"{}\" | CID: {} | Rank: {:.2}",
+                idx + 1,
+                result.title,
+                result.content_id,
+                result.rank_score
+            );
+        }
+        let top = &results[0];
+        match federation.fetch(&top.content_id).await {
+            Some(bytes) => println!(
+                "[Fetch] Received {} bytes for {}",
+                bytes.len(),
+                top.content_id
+            ),
+            None => println!("[Fetch] No artifact response for {}", top.content_id),
+        }
+    }
+    if partial {
+        println!("  [Partial] {answered}/{expected} shards answered; results may be incomplete.");
+    }
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("Error: {message}");
+    std::process::exit(1);
+}
+
+/// The private profile's identity. Unlike a public start this never goes on
+/// with a key it could not keep, and never replaces a file it cannot read.
+fn private_identity(path: &Path) -> IdentityManager {
+    if let Some(identity) = IdentityManager::load(path) {
+        return identity;
+    }
+    if path.exists() {
+        fail(format!(
+            "cannot read the private identity '{}'",
+            path.display()
+        ));
+    }
+    let identity = IdentityManager::new();
+    if let Err(error) = identity.save(path) {
+        fail(format!(
+            "cannot write the private identity '{}': {error}",
+            path.display()
+        ));
+    }
+    identity
+}
+
+/// Private mode. `parse_private_cli` has already refused everything that is not
+/// listed in [`NODE_CLI`], so options without an effect here are only skipped.
+async fn run_private(args: &[String], startup: PrivateStartup) {
+    // From here on no code in this process can open a direct network path.
+    egress::forbid_direct();
+
+    let mut identity_path = None;
+    let mut data_path = None;
+    let mut search_query = None;
+    let mut chat_peer = None;
+    let mut room = None;
+    let mut show_status = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--identity" => identity_path = rest.next().map(PathBuf::from),
+            "--data" => data_path = rest.next().map(PathBuf::from),
+            "--search" => search_query = rest.next().cloned(),
+            "--chat" => {
+                let hex = rest.next().map_or("", String::as_str);
+                chat_peer =
+                    Some(parse_public_key(hex).unwrap_or_else(|| {
+                        fail("--chat requires a 64-hex-character peer public key")
+                    }));
+            }
+            "--chat-via" => {
+                if !rest
+                    .next()
+                    .is_some_and(|via| via.eq_ignore_ascii_case("direct"))
+                {
+                    fail("only --chat-via direct is available with --private");
+                }
+            }
+            "--room" => {
+                let name = rest.next().map_or("", String::as_str).trim().to_lowercase();
+                if !pwb_core::net::is_valid_room_name(&name) {
+                    fail("--room needs up to 32 letters, digits, - _ .");
+                }
+                room = Some(name);
+            }
+            "--status" => show_status = true,
+            // Already consumed by `parse_private_cli`.
+            "--gateway" | "--proxy" | "--trust-anchor" => {
+                rest.next();
+            }
+            _ => {}
+        }
+    }
+    if room.is_some() && chat_peer.is_some() {
+        fail("--chat and --room each open a REPL; run one at a time");
+    }
+    for notice in &startup.notices {
+        eprintln!("[Private] {notice}");
+    }
+
+    let profile = PrivateProfile::resolve(
+        pwb_core::paths::home_dir().as_deref(),
+        identity_path,
+        data_path,
+        &|name| std::env::var(name).ok(),
+    )
+    .unwrap_or_else(|error| fail(error));
+    if let Err(error) = fs::create_dir_all(&profile.data) {
+        fail(format!(
+            "cannot create the private data directory '{}': {error}",
+            profile.data.display()
+        ));
+    }
+    let identity = private_identity(&profile.identity);
+    println!("PlainWeb node in private mode");
+    println!("  Node Identity Public Key : {}", identity.public_key());
+    println!("  SOCKS5 Proxy             : {}", startup.config.proxy);
+    println!("  Data Directory           : {}", profile.data.display());
+
+    let engine = NodeEngine::new_private(identity.keypair.clone(), startup.config.clone())
+        .unwrap_or_else(|error| fail(error));
+    if let Err(error) = engine.start().await {
+        fail(format!("cannot start the node engine: {error:?}"));
+    }
+
+    // Subscribe the services before a gateway can deliver anything.
+    let federation = Arc::new(
+        DistributedSearch::new(
+            engine.clone(),
+            Arc::new(SearchEngine::new()),
+            Arc::new(ArtifactHost::new()),
+            identity.keypair.clone(),
+        )
+        .with_private_mode(true),
+    );
+    tokio::spawn(Arc::clone(&federation).run());
+    let chat = pwb_node::chat::ChatService::with_data_dir(engine.clone(), &profile.data);
+    tokio::spawn(Arc::clone(&chat).run());
+    let rooms = pwb_node::room::RoomService::with_data_dir(
+        engine.clone(),
+        identity.keypair.clone(),
+        &profile.data,
+    );
+    tokio::spawn(Arc::clone(&rooms).run());
+    let blogs = pwb_node::blog::BlogService::with_data_dir(
+        engine.clone(),
+        identity.keypair.clone(),
+        &profile.data,
+    );
+    tokio::spawn(Arc::clone(&blogs).run());
+
+    println!("[Private] Connecting to a gateway…");
+    if engine
+        .connect_gateways(GATEWAY_CONNECT_TIMEOUT)
+        .await
+        .is_err()
+    {
+        engine.stop().await;
+        fail("no gateway answered; check the proxy, the gateway address and its key");
+    }
+    let connected: Vec<_> = startup
+        .config
+        .gateways
+        .iter()
+        .filter(|gateway| engine.get_peer(&gateway.public_key).is_some())
+        .collect();
+    for gateway in &connected {
+        println!("[Private] Connected to gateway {gateway}");
+    }
+
+    if show_status {
+        println!("\n[Status] Mode              : private");
+        println!("[Status] Identity          : {}", identity.public_key());
+        println!(
+            "[Status] Gateways          : {} of {} connected",
+            connected.len(),
+            startup.config.gateways.len()
+        );
+        println!("[Status] Profile           : {}", profile.root.display());
+    }
+    let one_shot = show_status || search_query.is_some();
+    if let Some(query) = search_query {
+        run_search(&federation, &query).await;
+    }
+    if !one_shot {
+        if let Err(error) = rooms.join(pwb_node::room::DEFAULT_ROOM) {
+            eprintln!("[Room] {error}");
+        }
+        if let Some(peer) = chat_peer {
+            spawn_chat_repl(Arc::clone(&chat), peer, pwb_node::chat::ChatRoute::Direct);
+        }
+        if let Some(room) = room {
+            spawn_room_repl(Arc::clone(&rooms), room);
+        }
+        println!("Node daemon active. Press Ctrl+C to stop.");
+        tokio::signal::ctrl_c().await.expect("wait for Ctrl+C");
+    }
+    engine.stop().await;
+    println!("[Network] Node stopped.");
 }
 
 fn print_help() {
@@ -107,6 +387,25 @@ fn print_help() {
     println!("      --room <name>           Join a public room and open a REPL to post in it");
     println!("      --demo                 Run the synthetic workload instead of real work");
     println!();
+    println!("Private mode (no direct connections; reach the network through a gateway):");
+    println!("      --private              Use only a gateway, through a SOCKS5 proxy (or PWB_PRIVATE=1)");
+    println!(
+        "      --gateway <host:port>/<hex_pubkey>  Gateway to use (1 to 3; or set PWB_GATEWAY)"
+    );
+    println!("      --proxy <ip:port>      SOCKS5 proxy, normally Tor (default: 127.0.0.1:9050;");
+    println!("                              loopback or private-range address)");
+    println!(
+        "                              Only --search, --chat, --room, --status, --identity and"
+    );
+    println!("                              --data work with it; everything else is refused.");
+    println!();
+    println!("Serving private clients:");
+    println!(
+        "      --gateway-listen <ip:port>  Accept private clients over TCP (put Tor in front)"
+    );
+    println!("      --gateway-max-clients <n>   Concurrent clients (default: 256)");
+    println!("      --gateway-max-per-ip <n>    Concurrent clients per public source address (default: 4)");
+    println!();
     println!("Domains and credits:");
     println!("      --claim <name>         Claim a .pwb name for the content you host");
     println!(
@@ -142,6 +441,17 @@ async fn main() {
         print_help();
         return;
     }
+    // Decided before anything else is parsed or opened: a mistake here must
+    // end the process, never fall back to a public start.
+    let env = |name: &str| std::env::var(name).ok();
+    match parse_private_cli(args.get(1..).unwrap_or_default(), &env, &NODE_CLI) {
+        Ok(Some(startup)) => return run_private(&args[1..], startup).await,
+        Ok(None) => {}
+        Err(error) => fail(error),
+    }
+    let mut gateway_listen: Option<SocketAddr> = None;
+    let mut gateway_max_clients: Option<usize> = None;
+    let mut gateway_max_per_ip: Option<usize> = None;
     let mut arg_index = 1;
     let mut connect_target: Option<String> = None;
     let mut stun_server: Option<String> = None;
@@ -537,10 +847,34 @@ async fn main() {
                 show_status = true;
                 arg_index += 1;
             }
+            "--gateway-listen" => {
+                gateway_listen = Some(
+                    args.get(arg_index + 1)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| fail("--gateway-listen requires an <ip:port> address")),
+                );
+                arg_index += 2;
+            }
+            flag @ ("--gateway-max-clients" | "--gateway-max-per-ip") => {
+                let limit = args
+                    .get(arg_index + 1)
+                    .and_then(|value| value.parse().ok())
+                    .filter(|limit| *limit > 0)
+                    .unwrap_or_else(|| fail(format!("{flag} requires a positive number")));
+                if flag == "--gateway-max-clients" {
+                    gateway_max_clients = Some(limit);
+                } else {
+                    gateway_max_per_ip = Some(limit);
+                }
+                arg_index += 2;
+            }
             _ => {
                 arg_index += 1;
             }
         }
+    }
+    if gateway_listen.is_none() && (gateway_max_clients.is_some() || gateway_max_per_ip.is_some()) {
+        fail("--gateway-max-clients and --gateway-max-per-ip need --gateway-listen");
     }
 
     if withdraw_join && write_join.is_none() {
@@ -1143,6 +1477,14 @@ async fn main() {
             ) {
                 continue;
             }
+            // A private client's fetch is the federation service's job: an
+            // empty "not held here" from this responder would end the client's
+            // wait before the swarm lookup made for it has answered.
+            if matches!(message, NetworkMessage::FetchArtifact { .. })
+                && system_engine.gateway_client_at(from).is_some()
+            {
+                continue;
+            }
             let registry = system_registry.lock().unwrap();
             let handler = SystemDomainHandler::new(
                 &system_search,
@@ -1166,33 +1508,7 @@ async fn main() {
     let chat = pwb_node::chat::ChatService::with_data_dir(engine.clone(), &data_dir);
     let chat_handle = tokio::spawn(Arc::clone(&chat).run());
     if let Some(peer) = chat_peer {
-        println!(
-            "[Chat] REPL with {} (via {}) — type a message, Ctrl-D to stop",
-            peer.to_hex(),
-            match chat_route {
-                pwb_node::chat::ChatRoute::Direct => "direct",
-                pwb_node::chat::ChatRoute::Onion => "onion",
-                pwb_node::chat::ChatRoute::Auto => "auto",
-            }
-        );
-        let chat = Arc::clone(&chat);
-        tokio::task::spawn_blocking(move || {
-            use std::io::BufRead;
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                // Failures are recorded on the service (and shown by the
-                // page); echo them here too, since a headless operator has
-                // no page to look at.
-                if let Err(error) = chat.send_via(&peer, line, chat_route) {
-                    eprintln!("[Chat] {error}");
-                }
-            }
-            println!("[Chat] Chat input closed; the node keeps running until Ctrl+C.");
-        });
+        spawn_chat_repl(Arc::clone(&chat), peer, chat_route);
     }
 
     // Public rooms (`chat.plain?room=`): every node joins the default room
@@ -1219,31 +1535,8 @@ async fn main() {
         &data_dir,
     );
     let _blog_handle = tokio::spawn(Arc::clone(&blogs).run());
-    if let Some(room) = room_arg.as_deref() {
-        if let Err(error) = rooms.join(room) {
-            eprintln!("[Room] {error}");
-        } else {
-            println!("[Room] REPL in {room} — type a message, Ctrl-D to stop");
-            let rooms = Arc::clone(&rooms);
-            let room = room.to_string();
-            tokio::task::spawn_blocking(move || {
-                use std::io::BufRead;
-                for line in std::io::stdin().lock().lines() {
-                    let Ok(line) = line else { break };
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    // Failures are recorded on the service (and shown by the
-                    // page); echo them here too, since a headless operator
-                    // has no page to look at.
-                    if let Err(error) = rooms.post(&room, line) {
-                        eprintln!("[Room] {error}");
-                    }
-                }
-                println!("[Room] Room input closed; the node keeps running until Ctrl+C.");
-            });
-        }
+    if let Some(room) = room_arg {
+        spawn_room_repl(Arc::clone(&rooms), room);
     }
 
     // Answer onion-delivered system requests through their return circuit, so
@@ -1856,39 +2149,7 @@ async fn main() {
     // serving works end-to-end. The process then exits instead of daemonizing.
     if let Some(query) = search_query {
         run_daemon = false;
-        println!("\n[Search] Querying the swarm for '{}'…", query);
-        let report = federation.query_report(&query).await;
-        let partial = report.partial();
-        let answered = report.shards_answered;
-        let expected = report.shards_expected;
-        let results = report.results;
-        if results.is_empty() {
-            println!("  No results from shards.");
-        } else {
-            for (idx, result) in results.iter().enumerate() {
-                println!(
-                    "  #{}: \"{}\" | CID: {} | Rank: {:.2}",
-                    idx + 1,
-                    result.title,
-                    result.content_id,
-                    result.rank_score
-                );
-            }
-            let top = &results[0];
-            match federation.fetch(&top.content_id).await {
-                Some(bytes) => println!(
-                    "[Fetch] Received {} bytes for {}",
-                    bytes.len(),
-                    top.content_id
-                ),
-                None => println!("[Fetch] No artifact response for {}", top.content_id),
-            }
-        }
-        if partial {
-            println!(
-                "  [Partial] {answered}/{expected} shards answered; results may be incomplete."
-            );
-        }
+        run_search(&federation, &query).await;
     }
 
     println!(
@@ -1928,6 +2189,23 @@ async fn main() {
     });
 
     if run_daemon && !claim_failed {
+        // Started only now: the node has joined and every service listens.
+        if let Some(listen) = gateway_listen {
+            let mut limits = GatewayLimits::default();
+            limits.max_clients = gateway_max_clients.unwrap_or(limits.max_clients);
+            limits.max_per_ip = gateway_max_per_ip.unwrap_or(limits.max_per_ip);
+            match engine.start_gateway(listen, limits).await {
+                Ok(bound) => println!(
+                    "[Gateway] Serving private clients on {bound}; gateway key {}",
+                    identity.public_key().to_hex()
+                ),
+                Err(error) => fail(format!("cannot serve as a gateway on {listen}: {error:?}")),
+            }
+            // Clients read the feed from their gateway, so it has to keep it.
+            if let Err(error) = blogs.subscribe() {
+                eprintln!("[Blog] {error}");
+            }
+        }
         println!("Node daemon active. Press Ctrl+C to stop.");
 
         // Keep the node alive so it can send/receive network traffic.
