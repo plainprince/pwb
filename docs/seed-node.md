@@ -70,6 +70,51 @@ both families, and whatever seeds or STUN server the node resolves follow the
 family it can dial. `ss -lunp | grep 7921` should show the address you
 expect: `0.0.0.0:7921` for the default, `[::]:7921` for a dual-stack bind.
 
+## 2b. Run it in Docker
+
+A [`Dockerfile`](../Dockerfile) at the repo root builds a slim image with a
+non-root user and a data volume at `/var/lib/pwb` (identity and state).
+
+```sh
+docker build -t pwb-seed .
+docker run -d --name pwb-seed \
+  -p 7921:7921/udp \
+  -v pwb-seed-data:/var/lib/pwb \
+  --restart unless-stopped \
+  pwb-seed
+docker logs pwb-seed   # prints the identity public key and connection link
+```
+
+The default flags are the same as the systemd unit (`--listen 0.0.0.0:7921`,
+`--no-stun`, `--data /var/lib/pwb`, loopback health on `127.0.0.1:7711`).
+Append flags after the image name to override them, for example
+`--listen [::]:7921` for dual-stack. The health endpoint stays on loopback
+inside the container unless you pass `--health-addr 0.0.0.0:7711
+--health-public` and publish TCP 7711. Back up the volume (not `identity.json`
+in clear text) if you want to keep the seed key across host rebuilds.
+
+## 2c. Run it with the helper script
+
+From the repo root, one command builds the image (if needed), starts the
+container with the flags above and prints the identity key, connection link
+and health status:
+
+```sh
+./run-seed.sh
+```
+
+The script first checks that `docker` and `curl` are installed and that the
+Docker daemon is reachable. If `ufw` is installed and active, it allows UDP
+7921 (and the health port only when `HEALTH_PORT` is set) with the comment
+`pwb seed node`, without adding duplicate rules. If `ufw` is missing or
+inactive, it says so and skips the firewall. It never installs or enables
+ufw.
+
+Use environment variables to change defaults, for example
+`HEALTH_PORT=7711 ./run-seed.sh` to also publish the health endpoint, or
+`CONTAINER=my-seed SEED_PORT=7922 ./run-seed.sh`. Run `./run-seed.sh stop` to stop
+the container; the container and volume are kept.
+
 ## 3. Publish the join information
 
 The default descriptor (`deploy/join.json`) is signed with the project's
