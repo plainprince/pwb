@@ -244,9 +244,7 @@ async fn a_private_engine_connects_only_through_the_proxy() {
 async fn a_dead_proxy_fails_closed_and_recovers() {
     // The gateway is named by a literal address with live canaries on it: a
     // direct TCP connection or datagram would land there.
-    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tcp.local_addr().unwrap().port();
-    let udp = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+    let (tcp, udp, port) = canaries().await;
 
     let stub = SocksStub::start().await;
     let gw = gateway(&stub).await;
@@ -302,6 +300,18 @@ async fn a_dead_proxy_fails_closed_and_recovers() {
     .await
     .expect("reconnects");
     assert_silent(&tcp, &udp).await;
+}
+
+/// A TCP listener and a UDP socket on one port number.
+async fn canaries() -> (TcpListener, UdpSocket, u16) {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        // Taken for UDP by someone else: draw another.
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)).await {
+            return (tcp, udp, port);
+        }
+    }
 }
 
 /// Route a second name for the gateway and return its UDP address.
