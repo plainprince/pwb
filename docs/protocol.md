@@ -87,7 +87,9 @@ only one of two values per circuit and cannot fingerprint a bulk transfer's
 size; recipients read `payload len` and discard the authenticated padding.
 
 A request may carry a **return path**: the relays to traverse (entry first)
-plus the first one's dial address. The originator derives it from the outbound
+plus the first one's dial address. The exit **ignores that address** and sends
+the reply to the source address of the cell that completed the request, which
+comes from that same relay. The field stays on the wire for older exits. The originator derives it from the outbound
 path without its exit (the responder), reversed, and ends it with a **one-time
 X25519 return key**, never its own onion key.
 `OnionKind::Reply` frames reuse the request id and carry no return path;

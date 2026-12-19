@@ -1,8 +1,8 @@
 //! Requester anonymity on onion circuits, and the punch-signal gate.
 
 use super::*;
-use crate::crypto::{DhPublicKey, Keypair};
-use crate::onion::{CELL_SIZE, ONION_VERSION};
+use crate::crypto::{DhKeypair, DhPublicKey, Keypair};
+use crate::onion::{OnionCell, CELL_SIZE, ONION_VERSION};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -308,4 +308,98 @@ async fn hole_punching_through_a_rendezvous_still_works() {
         .hole_punch_via(seed.key.public, target.key.public, Duration::from_secs(3))
         .await
         .expect("punch succeeds");
+}
+
+/// Count the onion cells that reach `socket` until it stays quiet.
+async fn cells_at(socket: &UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut count = 0;
+    while let Ok(Ok((len, _))) =
+        tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut buf)).await
+    {
+        if len == CELL_SIZE && buf[0] == ONION_VERSION {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// F14: a requester names any address it likes as the first return relay. The
+/// exit must answer the hop that delivered the request instead, even when its
+/// peer table (which gossip can fill) holds the named address for the named key.
+#[tokio::test]
+async fn the_exit_never_replies_to_an_address_the_requester_chose() {
+    let exit = Node::start().await;
+    let mut requests = exit.engine.subscribe_onion_requests();
+    let previous_hop = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let victim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let victim_addr = victim.local_addr().unwrap();
+
+    // Unknown to the exit first, then planted in its table at the victim.
+    for planted in [false, true] {
+        let named = Keypair::generate();
+        if planted {
+            exit.engine.connect_to(victim_addr, named.public).unwrap();
+        }
+        let hop = |key: &Keypair| DhPublicKey::from_ed25519(&key.public).unwrap();
+        let return_path = OnionReturnPath {
+            first_hop: victim_addr,
+            path: vec![
+                hop(&named),
+                hop(&Keypair::generate()),
+                hop(&Keypair::generate()),
+            ],
+        };
+        let requester = Keypair::generate();
+        let message = serde_json::to_vec(&query(&requester)).unwrap();
+        let chunks = onion_transport::encode_message_with(
+            &requester,
+            OnionKind::Request,
+            [u8::from(planted); 16],
+            Some(&return_path),
+            &message,
+        )
+        .unwrap();
+        // Peel as the two earlier relays would, so this socket is the hop
+        // that hands the cells to the exit.
+        let relays = [DhKeypair::generate(), DhKeypair::generate()];
+        let outbound = [relays[0].public, relays[1].public, exit.dh()];
+        for chunk in chunks {
+            let mut cell = OnionCell::encapsulate(&chunk, &outbound).unwrap();
+            for relay in &relays {
+                cell = cell.peel(relay).unwrap().unwrap().forward.unwrap();
+            }
+            previous_hop
+                .send_to(&cell.to_bytes(), exit.addr)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let request = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+            .await
+            .expect("the exit receives the request")
+            .unwrap();
+        exit.engine.send_onion_reply(&request, &answer()).unwrap();
+
+        let (answered, reflected) = tokio::join!(cells_at(&previous_hop), cells_at(&victim));
+        assert_eq!(reflected, 0, "reply cells reached a third party");
+        assert!(answered > 0, "the previous hop got no reply");
+    }
+}
+
+/// The requester's idea of a relay's address can differ from the one the exit
+/// can reach it at (NAT, several interfaces). The exit's observation wins.
+#[tokio::test]
+async fn a_reply_does_not_depend_on_the_requesters_view_of_the_return_relay() {
+    let (origin, [a, b, c]) = mesh().await;
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // The origin only uses `b`'s address to fill in the return path.
+    origin
+        .engine
+        .connect_to(dead.local_addr().unwrap(), b.key.public)
+        .unwrap();
+    let mut exit = c.engine.subscribe_onion_requests();
+    let (request, _, waiter) = request(&origin, vec![a.dh(), b.dh(), c.dh()], &mut exit).await;
+    c.engine.send_onion_reply(&request, &answer()).unwrap();
+    assert_eq!(waiter.await.unwrap().unwrap(), answer());
 }

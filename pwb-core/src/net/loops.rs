@@ -26,7 +26,9 @@ use super::messages::{
     decode_punch_probe, encode_punch_probe, BlogEntryWire, NetworkMessage, OutgoingDatagram,
     RoomPostWire, MAX_CHAT_TEXT, PUNCH_MAGIC,
 };
-use super::onion_transport::{self, OnionAssembly, OnionKind, OnionRequest, RelayEvent};
+use super::onion_transport::{
+    self, OnionAssembly, OnionKind, OnionRequest, OnionReturnPath, RelayEvent,
+};
 use super::punch::PunchTrust;
 use super::return_keys::{ReturnKeys, ReturnRegistry};
 
@@ -1255,10 +1257,20 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
             // credit (only forwarded cells do), which also stops a sender
             // from minting by sealing valid messages to this node.
             state.metrics.record_onion_request();
+            // The address on the wire is the requester's claim; replying to it
+            // would let anyone aim a large reply at a third party. The first
+            // return relay is the hop that handed over this request, so answer
+            // the address its cell came from. The peer table is no substitute:
+            // gossip can put any address under any key, and an exit need not
+            // know that relay at all.
+            let return_path = decoded.return_path.map(|path| OnionReturnPath {
+                first_hop: from,
+                ..path
+            });
             let request = OnionRequest {
                 sender: decoded.sender,
                 request_id: decoded.request_id,
-                return_path: decoded.return_path,
+                return_path,
                 message: message.clone(),
             };
             try_deliver(

@@ -106,6 +106,24 @@ a throwaway key and number it at random. Chat, and any caller of
 `send_onion_request` or `send_onion`, signs with the node identity: there the
 exit is meant to know who is asking.
 
+#### Where the exit sends a reply
+
+A reply can be many times larger than its request (a 4 KiB envelope in, up to
+48 KiB out, about 535 cells), so the requester must not choose who receives it.
+The exit discards the first-return-relay address written in the request and
+answers the source address of the cell that completed the request. It does not
+look the relay up in its peer table: gossip can file any address under any key,
+and an exit need not know that relay. Limits:
+
+- Cells carry no proof of their source. A sender able to **spoof UDP source
+  addresses** can still aim one reply at a third party, per request it sends.
+  Nothing here requires a return-routability check.
+- An exit running an older version still sends to the address in the request.
+- Relays after the first return relay are resolved from each relay's own peer
+  table (or its return-key registrations), one cell out per cell in. Those
+  tables include gossiped, unverified addresses, so a relay can be made to send
+  single cells to an address it has only heard about, without amplification.
+
 ### 6. Timing and traffic analysis (raised cost)
 
 Cover traffic (`CoverTraffic` / `CoverDispatch`) emits decoy cells that are
@@ -147,7 +165,8 @@ the onion layer, the exit learns the query/content. The destination service is
 part of the path, so it necessarily knows it was the recipient. It also learns:
 
 - every relay of the circuit, the entry included, and therefore the path
-  length, plus the dial address of the first return relay;
+  length, plus the address of the first return relay (the hop that delivered
+  the request) and whatever address the requester wrote for it;
 - the signer of the request: a throwaway key for private lookups, the node
   identity for chat and other identity-signed requests;
 - timing. Circuits are built only from the requester's **direct peers**, so the
@@ -304,6 +323,7 @@ their own design docs.
 | Distinguishing the final hop from an intermediate hop | Yes |
 | Origin IP revealed to downstream relays by a request | Yes (but relays are direct peers and already know it) |
 | Requester's long-term key in the return path | Yes (one-time return key; fails closed) |
+| Exit made to flood a third party with a reply | Yes, except by a sender that spoofs UDP source addresses (upgraded exits) |
 | Requester identified by the signer of the request | Private lookups: yes. Chat and identity-signed requests: no, by design |
 | Cells linkable across hops by colluding relays | No |
 | Correlating the cells of one multi-cell message | Partial (fixed envelope classes hide exact size; shared fragment id and timing remain) |

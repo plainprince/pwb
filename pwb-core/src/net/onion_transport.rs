@@ -99,7 +99,9 @@ impl OnionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnionReturnPath {
     /// Dial address of the first return relay (the request's second-to-last
-    /// hop). The responder sends the reply cells here.
+    /// hop). The responder sends the reply cells here. In a delivered
+    /// [`OnionRequest`] this is the address the request arrived from; the
+    /// address the requester wrote on the wire is discarded.
     pub first_hop: SocketAddr,
     /// Relays to traverse, entry first, ending at the originator's one-time
     /// return key.
