@@ -44,6 +44,7 @@ impl NetPolicy {
     /// must connect to exactly these and never resolve the name again, so a
     /// second DNS answer cannot swap in another target.
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        pwb_core::net::egress::ensure_direct("page networking")?;
         let mut addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
         let resolved = addrs.clone();
         addrs.retain(|addr| self.permits(addr));

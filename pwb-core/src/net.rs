@@ -29,6 +29,7 @@
 mod addr;
 mod cell_channel;
 mod e2ee;
+pub mod egress;
 mod engine;
 mod envelope;
 mod loops;
@@ -37,6 +38,7 @@ mod onion_transport;
 mod punch;
 pub mod reliability;
 mod return_keys;
+pub mod socks5;
 pub use reliability::{PendingSend, ReliabilityTracker};
 
 #[cfg(test)]

@@ -37,6 +37,7 @@ pub struct CellChannel {
 impl CellChannel {
     /// Bind a channel on `local` (use port `0` for an ephemeral port).
     pub async fn bind(local: SocketAddr) -> std::io::Result<Self> {
+        super::egress::ensure_direct("a UDP socket")?;
         let socket = UdpSocket::bind(local).await?;
         let bound = socket.local_addr()?;
         Ok(Self {

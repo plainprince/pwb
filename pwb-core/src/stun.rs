@@ -230,6 +230,7 @@ pub async fn discover_mapped_address(
     server: SocketAddr,
     timeout: Duration,
 ) -> Option<SocketAddr> {
+    crate::net::egress::ensure_direct("a STUN query").ok()?;
     let mut txn_id = [0u8; TRANSACTION_ID_LEN];
     for byte in &mut txn_id {
         *byte = rand::random();

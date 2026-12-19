@@ -88,6 +88,7 @@ impl DiscoveryService {
         keypair: Keypair,
         peer_table: Arc<Mutex<HashMap<PublicKey, PeerInfo>>>,
     ) -> std::io::Result<Self> {
+        crate::net::egress::ensure_direct("LAN discovery")?;
         // Bind both address families. Either may be unavailable — a v4-less
         // v6-only host or the reverse — so each failure is remembered only to
         // report when *neither* socket could bind.

@@ -189,6 +189,8 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, JoinSourceError> {
 }
 
 fn fetch_http(url: &str) -> Result<Vec<u8>, JoinSourceError> {
+    pwb_core::net::egress::ensure_direct("fetching a join descriptor")
+        .map_err(|e| JoinSourceError::Fetch(e.to_string()))?;
     let response = ureq::builder()
         .timeout(JOIN_FETCH_TIMEOUT)
         .user_agent("pwb-join/1")

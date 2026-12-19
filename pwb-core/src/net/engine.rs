@@ -157,6 +157,8 @@ pub async fn resolve_bootstrap_peer(
     let address = if let Ok(address) = host.parse::<SocketAddr>() {
         address
     } else {
+        // A lookup would tell the local resolver which seed this node wants.
+        super::egress::ensure_direct("resolving a seed name").ok()?;
         let lookup = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(host));
         let resolved = lookup.await.ok()?.ok()?;
         prefer_family(resolved, preferred_family)?
@@ -2251,6 +2253,7 @@ pub async fn peer_exchange_loop(engine: NodeEngine, sender_pubkey: PublicKey, in
 /// intact. The OS may clamp the request; that is not fatal.
 fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    super::egress::ensure_direct("a UDP socket")?;
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
     let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
@@ -2269,6 +2272,7 @@ fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 /// machine's routable LAN IP when behind a NAT. Returns `None` when no such
 /// address can be determined.
 pub fn best_effort_local_ip(preferred_family: SocketAddr) -> Option<IpAddr> {
+    super::egress::ensure_direct("probing the local address").ok()?;
     let target = if matches!(preferred_family.ip(), IpAddr::V6(_)) {
         "[2001:4860:4860::8888]:443"
     } else {
