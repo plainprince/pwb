@@ -8,13 +8,13 @@
 //! the proxy side.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Address rules for one page session. The default allows public addresses
-/// only. It is set from Rust alone: nothing exposed to page scripts can read
+/// that are not this machine's own. It is set from Rust alone: nothing exposed to page scripts can read
 /// or change it, and release builds have no way to widen it.
 #[derive(Clone, Default)]
 pub(crate) struct NetPolicy {
@@ -37,7 +37,7 @@ impl NetPolicy {
         if self.exempt.contains(addr) {
             return true;
         }
-        is_public(addr.ip())
+        is_public(addr.ip()) && !is_this_machine(addr.ip())
     }
 
     /// Resolve `host:port` and keep only the permitted addresses. Callers
@@ -64,6 +64,8 @@ impl NetPolicy {
         ureq::AgentBuilder::new()
             // A proxy would resolve names itself and skip the check.
             .try_proxy_from_env(false)
+            // `fetch` follows redirects itself, to preflight each target.
+            .redirects(0)
             .resolver(move |netloc: &str| policy.resolve(netloc))
             .build()
     }
@@ -80,6 +82,39 @@ impl NetPolicy {
             }
         }
         Err(last.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
+    }
+}
+
+/// Whether a public-looking address is this machine's own, or for IPv6 in the
+/// same /64 as the address this machine would reach it from (its own network).
+/// Sends no packets. Other on-link prefixes are not detected: telling them
+/// apart needs the interface netmasks, which the standard library lacks.
+fn is_this_machine(ip: IpAddr) -> bool {
+    // Only an assigned address can be bound, unless the system allows
+    // non-local binds, which the documentation address reveals.
+    let binds = |ip: IpAddr| UdpSocket::bind((ip, 0)).is_ok();
+    let unassigned: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 1).into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    };
+    if binds(ip) && !binds(unassigned) {
+        return true;
+    }
+    // Connecting a UDP socket only chooses the route and source address.
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let source = UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            socket.connect((ip, 9))?;
+            socket.local_addr()
+        })
+        .map(|addr| addr.ip());
+    match (source, ip) {
+        (Ok(IpAddr::V6(source)), IpAddr::V6(ip)) => source.segments()[..4] == ip.segments()[..4],
+        (Ok(source), ip) => source == ip,
+        (Err(_), _) => false,
     }
 }
 
@@ -189,5 +224,28 @@ mod tests {
         let public = NetPolicy::default();
         assert!(public.resolve("1.1.1.1:443").is_ok());
         assert!(public.resolve("[2606:4700:4700::1111]:443").is_ok());
+    }
+
+    #[test]
+    fn this_machines_own_addresses_are_refused() {
+        // Connecting a UDP socket sends nothing; it only picks the source.
+        for (bind, peer) in [
+            ("0.0.0.0:0", "8.8.8.8:53"),
+            ("[::]:0", "[2001:4860:4860::8888]:53"),
+        ] {
+            let Ok(socket) = std::net::UdpSocket::bind(bind) else {
+                continue;
+            };
+            if socket.connect(peer).is_err() {
+                continue;
+            }
+            let own = socket.local_addr().unwrap().ip();
+            assert!(super::is_this_machine(own), "{own}");
+            assert!(!NetPolicy::default().permits(&(own, 80).into()), "{own}");
+        }
+        assert!(!super::is_this_machine("8.8.8.8".parse().unwrap()));
+        assert!(!super::is_this_machine(
+            "2001:4860:4860::8888".parse().unwrap()
+        ));
     }
 }

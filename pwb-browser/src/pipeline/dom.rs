@@ -8,7 +8,7 @@ pub(super) fn find_node_by_id<'a>(
     node: &'a mut crate::dom::DomNode,
     id: &str,
 ) -> Option<&'a mut crate::dom::DomNode> {
-    if node.id.to_string() == id || node.attributes.get("id").map(|v| v == id).unwrap_or(false) {
+    if crate::dom::id_matches(node, id) {
         return Some(node);
     }
     for child in &mut node.children {

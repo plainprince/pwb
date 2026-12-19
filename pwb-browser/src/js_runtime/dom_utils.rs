@@ -1,7 +1,41 @@
 //! DOM traversal and manipulation helpers shared across the JS runtime bindings.
 
-use crate::dom::DomNode;
+use super::core::in_devtools_scope;
+use crate::dom::{id_matches, DomNode, CHROME_ID_BASE, DEVTOOLS_ID_BASE};
 use std::collections::HashMap;
+
+/// The first node id the running code may not reach (see
+/// [`DEVTOOLS_ID_BASE`]).
+pub(crate) fn id_limit() -> usize {
+    if in_devtools_scope() {
+        CHROME_ID_BASE
+    } else {
+        DEVTOOLS_ID_BASE
+    }
+}
+
+pub(crate) fn is_devtools_id(id: usize) -> bool {
+    (DEVTOOLS_ID_BASE..CHROME_ID_BASE).contains(&id)
+}
+
+/// The root's devtools child, when devtools code is looking up `selector`: its
+/// own `#id`s and `.class`es win over a page's copies of them.
+fn devtools_child(node: &DomNode, selector: &str) -> Option<usize> {
+    if !in_devtools_scope() || selector.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    node.children.iter().position(|c| is_devtools_id(c.id))
+}
+
+/// Add `child` to `parent`, below anything the browser draws over the page.
+pub(crate) fn push_child(parent: &mut DomNode, child: DomNode) {
+    let at = parent
+        .children
+        .iter()
+        .position(|c| c.id >= DEVTOOLS_ID_BASE)
+        .unwrap_or(parent.children.len());
+    parent.children.insert(at, child);
+}
 
 /// Parse a tiny JSON object (`{"k": "v", ...}`) into string params. Values
 /// are unquoted; a bare `{}`/empty string yields an empty map.
@@ -59,8 +93,13 @@ pub(crate) fn reassign_ids(node: &mut DomNode, base: usize) -> usize {
     next - 1
 }
 
+/// The largest id outside the browser's reserved ranges.
 pub(crate) fn max_node_id(node: &DomNode) -> usize {
-    let mut max = node.id;
+    let mut max = if node.id < DEVTOOLS_ID_BASE {
+        node.id
+    } else {
+        0
+    };
     for child in &node.children {
         max = max.max(max_node_id(child));
     }
@@ -76,7 +115,15 @@ pub(crate) fn js_escape(s: &str) -> String {
 }
 
 pub(crate) fn find_node_by_id<'a>(node: &'a DomNode, id: &str) -> Option<&'a DomNode> {
-    if node.id.to_string() == id || node.attributes.get("id").map(|v| v == id).unwrap_or(false) {
+    if node.id >= id_limit() {
+        return None;
+    }
+    if let Some(at) = devtools_child(node, "#") {
+        if let Some(found) = find_node_by_id(&node.children[at], id) {
+            return Some(found);
+        }
+    }
+    if id_matches(node, id) {
         return Some(node);
     }
     for child in &node.children {
@@ -88,6 +135,14 @@ pub(crate) fn find_node_by_id<'a>(node: &'a DomNode, id: &str) -> Option<&'a Dom
 }
 
 pub(crate) fn find_node_by_selector<'a>(node: &'a DomNode, selector: &str) -> Option<&'a DomNode> {
+    if node.id >= id_limit() {
+        return None;
+    }
+    if let Some(at) = devtools_child(node, selector) {
+        if let Some(found) = find_node_by_selector(&node.children[at], selector) {
+            return Some(found);
+        }
+    }
     // Attribute selector: [attr] or [attr=value]
     if selector.starts_with('[') && selector.ends_with(']') {
         let inner = &selector[1..selector.len() - 1];
@@ -137,6 +192,14 @@ pub(crate) fn find_node_by_selector_mut<'a>(
     node: &'a mut DomNode,
     selector: &str,
 ) -> Option<&'a mut DomNode> {
+    if node.id >= id_limit() {
+        return None;
+    }
+    if let Some(at) = devtools_child(node, selector) {
+        if find_node_by_selector(&node.children[at], selector).is_some() {
+            return find_node_by_selector_mut(&mut node.children[at], selector);
+        }
+    }
     if selector.starts_with('[') && selector.ends_with(']') {
         let inner = &selector[1..selector.len() - 1];
         let (attr, expected) = inner
@@ -184,7 +247,15 @@ pub(crate) fn find_node_by_selector_mut<'a>(
 }
 
 pub(crate) fn find_node_by_id_mut<'a>(node: &'a mut DomNode, id: &str) -> Option<&'a mut DomNode> {
-    if node.id.to_string() == id || node.attributes.get("id").map(|v| v == id).unwrap_or(false) {
+    if node.id >= id_limit() {
+        return None;
+    }
+    if let Some(at) = devtools_child(node, "#") {
+        if find_node_by_id(&node.children[at], id).is_some() {
+            return find_node_by_id_mut(&mut node.children[at], id);
+        }
+    }
+    if id_matches(node, id) {
         return Some(node);
     }
     for child in &mut node.children {
@@ -198,6 +269,9 @@ pub(crate) fn find_node_by_id_mut<'a>(node: &'a mut DomNode, id: &str) -> Option
 /// Remove the node with `target_id` from the tree (searching every level) and
 /// return it, so it can be kept alive as a detached node (`el.remove()`).
 pub(crate) fn remove_node_from_tree(node: &mut DomNode, target_id: usize) -> Option<DomNode> {
+    if node.id >= id_limit() || target_id >= id_limit() {
+        return None;
+    }
     if let Some(pos) = node.children.iter().position(|c| c.id == target_id) {
         return Some(node.children.remove(pos));
     }

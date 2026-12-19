@@ -35,7 +35,10 @@ pub fn build_layout_tree(
         .root
         .children
         .iter()
-        .find(|child| child.attributes.get("id").map(String::as_str) == Some("__pwb_chrome"))
+        .find(|child| {
+            child.id >= crate::dom::CHROME_ID_BASE
+                && child.attributes.get("id").map(String::as_str) == Some("__pwb_chrome")
+        })
         .and_then(|node| {
             compute_style(node).height.and_then(|height| {
                 resolve_unit(

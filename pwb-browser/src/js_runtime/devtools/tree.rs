@@ -1,6 +1,6 @@
 //! Devtools tree collection, rebuild, and selection highlighting.
 
-use crate::dom::{Dom, DomNode};
+use crate::dom::{Dom, DomNode, DEVTOOLS_ID_BASE};
 use pwb_core::spec::Tag;
 use std::collections::HashSet;
 
@@ -14,7 +14,7 @@ use super::tree_row::{make_close_row, make_leaf_row, make_open_row, resolve_styl
 /// `kind` is `o` (opening-tag row), `c` (closing-tag row, emitted after the
 /// children) or `l` (a single leaf row carrying the element's text).
 pub(crate) fn collect_dom_tree_lines(node: &DomNode, depth: usize, out: &mut String) {
-    if node.attributes.contains_key("data-devtools") {
+    if node.attributes.contains_key("data-devtools") || node.id >= DEVTOOLS_ID_BASE {
         return;
     }
     let id_attr = node.attributes.get("id").cloned().unwrap_or_default();

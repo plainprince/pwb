@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use pwb_core::spec::{PlainNode, Tag};
 
+use crate::dom::CHROME_ID_BASE;
 use crate::dom::{Dom, DomNode};
 use crate::layout::measure_text_width;
 use crate::theme::{self, CloseButton, Metrics, Theme, ThemeInfo};
@@ -31,6 +32,8 @@ pub const NEW_TAB_URL: &str = "search.plain";
 /// Element id of the page-error banner. Like [`CHROME_PREFIX`] ids, it is
 /// browser chrome and cannot come from a page bundle.
 pub const ERROR_BANNER_ID: &str = "__pwb_errors";
+/// Where the banner is numbered within the chrome's range.
+const BANNER_ID_OFFSET: usize = 1 << 16;
 
 /// One open tab. `history`/`index` implement per-tab back/forward; navigating
 /// truncates the forward entries (standard browser behavior).
@@ -525,6 +528,9 @@ pub fn chrome_hover_suffix(root: &DomNode, node_id: usize) -> Option<String> {
         let Some(node) = crate::dom::find_node_by_id_ref(root, &id.to_string()) else {
             continue;
         };
+        if node.id < CHROME_ID_BASE {
+            continue;
+        }
         let Some(element_id) = node.attributes.get("id") else {
             continue;
         };
@@ -546,7 +552,9 @@ pub fn find_chrome(root: &DomNode, suffix: &str) -> Option<usize> {
 }
 
 fn find_by_element_id<'a>(node: &'a DomNode, element_id: &str) -> Option<&'a DomNode> {
-    if node.attributes.get("id").map(String::as_str) == Some(element_id) {
+    if node.id >= CHROME_ID_BASE
+        && node.attributes.get("id").map(String::as_str) == Some(element_id)
+    {
         return Some(node);
     }
     for child in &node.children {
@@ -581,13 +589,6 @@ fn ancestor_ids(root: &DomNode, target: usize) -> Vec<usize> {
     path.pop(); // the clicked node itself; the caller adds it only once
     path.reverse();
     path
-}
-
-fn max_node_id(node: &DomNode) -> usize {
-    node.children
-        .iter()
-        .map(max_node_id)
-        .fold(node.id, usize::max)
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,9 +1149,14 @@ pub fn install_chrome(
     dom.root
         .children
         .retain(|child| child.attributes.get("id").map(String::as_str) != Some("__pwb_chrome"));
-    let next_id = max_node_id(&dom.root) + 1;
     let metrics = Metrics::for_window(theme, viewport_width, viewport_height);
-    let chrome = chrome_tree(shell, theme, &metrics, viewport_width as f32, next_id);
+    let chrome = chrome_tree(
+        shell,
+        theme,
+        &metrics,
+        viewport_width as f32,
+        CHROME_ID_BASE,
+    );
     // Paint above the page but below the devtools overlay, which is mounted as
     // a later root child. Appending unconditionally would put the bar on top of
     // the devtools sidebar's header.
@@ -1184,7 +1190,7 @@ pub fn install_error_banner(
         return;
     };
     let metrics = Metrics::for_window(theme, viewport_width, viewport_height);
-    let base = max_node_id(&dom.root) + 1;
+    let base = CHROME_ID_BASE + BANNER_ID_OFFSET;
     let mut banner = plain_node(base, Tag::View, Some(ERROR_BANNER_ID), "pwb-errors");
     for (name, value) in [
         ("position", "fixed".to_string()),
@@ -1638,7 +1644,7 @@ mod tests {
         shell.peers = 3;
         let theme = theme();
         let metrics = Metrics::for_window(&theme, 900, 650);
-        let first = chrome_tree(&shell, &theme, &metrics, 900.0, 1000);
+        let first = chrome_tree(&shell, &theme, &metrics, 900.0, CHROME_ID_BASE);
         let dom = chrome_dom(&shell, 900, 650);
         assert_eq!(
             node_by_id(&dom, "chrome")
@@ -1722,7 +1728,7 @@ mod tests {
 
         let mut hovered = plain.clone();
         hovered.chrome_hover = Some("tab_1".to_string());
-        let hovered_tree = chrome_tree(&hovered, &theme, &metrics, 900.0, 1000);
+        let hovered_tree = chrome_tree(&hovered, &theme, &metrics, 900.0, CHROME_ID_BASE);
         let hovered_dom = Dom {
             title: "x".into(),
             root: hovered_tree,
@@ -1742,7 +1748,7 @@ mod tests {
         // A theme can pin the close button on every tab or remove it entirely.
         let mut always = theme.clone();
         always.layout.close_button = CloseButton::Always;
-        let tree = chrome_tree(&plain, &always, &metrics, 900.0, 1000);
+        let tree = chrome_tree(&plain, &always, &metrics, 900.0, CHROME_ID_BASE);
         let dom = Dom {
             title: "x".into(),
             root: tree,
@@ -1752,7 +1758,7 @@ mod tests {
         assert!(find_chrome(&dom.root, "close_2").is_some());
         let mut never = theme.clone();
         never.layout.close_button = CloseButton::Never;
-        let tree = chrome_tree(&plain, &never, &metrics, 900.0, 1000);
+        let tree = chrome_tree(&plain, &never, &metrics, 900.0, CHROME_ID_BASE);
         let dom = Dom {
             title: "x".into(),
             root: tree,
@@ -1916,7 +1922,7 @@ mod tests {
         let theme = theme();
         let metrics = Metrics::for_window(&theme, 900, 650);
         let shell = shell();
-        let tree = chrome_tree(&shell, &theme, &metrics, 900.0, 1000);
+        let tree = chrome_tree(&shell, &theme, &metrics, 900.0, CHROME_ID_BASE);
         fn find_icon(node: &DomNode) -> Option<String> {
             if node.tag == Tag::Icon {
                 return node.attributes.get("icon").cloned();

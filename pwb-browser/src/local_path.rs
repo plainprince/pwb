@@ -147,8 +147,11 @@ pub fn admit(url: &str, origin: Origin, is_registered: impl Fn(&str) -> bool) ->
         Origin::LocalPage => is_safe_local_path(clean),
         Origin::ListPage | Origin::BuiltinPage | Origin::RemotePage => false,
     };
+    // The user may also name any other file by a relative path (`dir/a.bin`).
+    let names_file =
+        is_pwb_file_name(clean) || origin == Origin::User && clean.contains(is_separator);
     if may_open
-        && is_pwb_file_name(clean)
+        && names_file
         && SystemUrl::parse(clean).is_none()
         && !clean.starts_with("content.pwb/")
         && !is_registered(clean)
@@ -239,6 +242,23 @@ mod tests {
         assert_eq!(
             admit("Cargo.toml", Origin::User, none).as_deref(),
             Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn users_keep_relative_paths_without_a_leading_dot() {
+        // Tests run in the crate directory.
+        let none = |_: &str| false;
+        assert_eq!(
+            admit("src/lib.rs", Origin::User, none).as_deref(),
+            Some("file.pwb/src/lib.rs")
+        );
+        for url in ["src/nope.bin", "search.plain?q=src/lib.rs"] {
+            assert_eq!(admit(url, Origin::User, none).as_deref(), Some(url));
+        }
+        assert_eq!(
+            admit("src/lib.rs", Origin::RemotePage, none).as_deref(),
+            Some("src/lib.rs")
         );
     }
 }

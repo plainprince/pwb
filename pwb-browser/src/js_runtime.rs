@@ -12,6 +12,8 @@ pub use async_ops::{
 };
 pub(crate) use core::reset_js_context;
 pub use core::{DomHandle, JsError};
+pub(crate) use dom_utils::reassign_ids;
+pub(crate) use script::execute_devtools_script;
 pub use script::{execute_script, execute_script_named};
 
 #[cfg(test)]

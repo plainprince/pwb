@@ -1,7 +1,7 @@
 //! DevTools panel state and refresh helpers.
 
-use crate::dom::Dom;
-use crate::js_runtime::{execute_script_named, DomHandle};
+use crate::dom::{Dom, DEVTOOLS_ID_BASE};
+use crate::js_runtime::{execute_devtools_script, reassign_ids, DomHandle};
 use crate::layout::find_box_by_id;
 use pwb_core::wire::Bundle;
 
@@ -18,7 +18,8 @@ pub(super) struct DevToolsState {
 /// devtools working when the page context is recreated.
 pub(super) fn mount_devtools(handle: &DomHandle, bundle: &Bundle, open: bool) -> Option<usize> {
     let mut devtools_dom = Dom::from_bundle(bundle);
-    let root_id = devtools_dom.root.id;
+    let root_id = DEVTOOLS_ID_BASE;
+    reassign_ids(&mut devtools_dom.root, root_id);
     devtools_dom
         .root
         .attributes
@@ -36,7 +37,7 @@ pub(super) fn mount_devtools(handle: &DomHandle, bundle: &Bundle, open: bool) ->
     if let Some(script_bytes) = &bundle.script_payload {
         if let Ok(script) = std::str::from_utf8(script_bytes) {
             // Name the script so its errors have readable stack frames.
-            if let Err(e) = execute_script_named(handle, script, "devtools.pjs") {
+            if let Err(e) = execute_devtools_script(handle, script, "devtools.pjs") {
                 eprintln!("[DevTools JS Error] Devtools script failed: {:?}", e);
             }
         }
@@ -68,7 +69,7 @@ pub(super) fn refresh_devtools(handle: &DomHandle, size: (u32, u32)) {
     // pixels like every other authored tree, so convert once here.
     let (width, height) = crate::dpi::logical_size(size.0, size.1);
     let script = format!("__pwb_refreshDevtools({width}, {height});");
-    if let Err(e) = execute_script_named(handle, &script, "browser.js") {
+    if let Err(e) = execute_devtools_script(handle, &script, "browser.js") {
         eprintln!("[DevTools] refresh failed: {:?}", e);
     }
 }

@@ -102,6 +102,9 @@ pub fn spawn_fetch(
     });
 }
 
+/// How many redirects one `fetch` follows.
+const MAX_REDIRECTS: usize = 5;
+
 fn perform_fetch(
     policy: &NetPolicy,
     url: &str,
@@ -109,41 +112,78 @@ fn perform_fetch(
     headers: &[(String, String)],
     body: &str,
 ) -> Result<FetchResponse, String> {
-    let target = parse_url(url, ["http", "https"])?;
-    let method = method.to_ascii_uppercase();
+    let mut target = parse_url(url, ["http", "https"])?;
+    let mut method = method.to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err("TypeError: unsupported request method".to_string());
     }
-    let mut req = policy.agent().request_url(&method, &target);
+    // One value per name, as sent: what is preflighted is what goes out.
+    let mut sent: Vec<(String, String)> = Vec::new();
     for (k, v) in headers {
         if !is_valid_header(k, v) {
             return Err("TypeError: invalid request header".to_string());
         }
         if !is_forbidden_header(k) {
-            req = req.set(k, v);
+            sent.retain(|(name, _)| !name.eq_ignore_ascii_case(k));
+            sent.push((k.clone(), v.clone()));
         }
     }
-    // A page is a local bundle with no web origin of its own.
-    req = req.set("Origin", "null");
-    let resp = match method.as_str() {
-        "GET" | "HEAD" => req.call(),
-        _ => req.send_string(body),
-    };
-    // 4xx/5xx reject the promise, but only tell the script the status if the
-    // response is readable at all.
-    let (resp, failed) = match resp {
-        Ok(resp) => (resp, false),
-        Err(ureq::Error::Status(_, resp)) => (resp, true),
-        Err(e) => return Err(network_error(e)),
+    let mut send_body = !matches!(method.as_str(), "GET" | "HEAD");
+    let agent = policy.agent();
+    let mut redirects = 0;
+    let (resp, failed) = loop {
+        #[cfg(not(feature = "permissive-cors"))]
+        preflight(&agent, &target, &method, &sent)?;
+        let mut req = agent.request_url(&method, &target);
+        for (k, v) in &sent {
+            req = req.set(k, v);
+        }
+        // A page is a local bundle with no web origin of its own.
+        req = req.set("Origin", "null");
+        let resp = if send_body {
+            req.send_string(body)
+        } else {
+            req.call()
+        };
+        // 4xx/5xx reject the promise, but only tell the script the status if
+        // the response is readable at all.
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => break (resp, true),
+            Err(e) => return Err(network_error(e)),
+        };
+        let status = resp.status();
+        let location = match status {
+            301 | 302 | 303 | 307 | 308 => resp.header("location"),
+            _ => None,
+        };
+        let Some(location) = location else {
+            break (resp, false);
+        };
+        redirects += 1;
+        if redirects > MAX_REDIRECTS {
+            return Err(network_error("too many redirects"));
+        }
+        let next = target.join(location).map_err(network_error)?;
+        let next = parse_url(next.as_str(), ["http", "https"])?;
+        let becomes_get = match status {
+            303 => !matches!(method.as_str(), "GET" | "HEAD"),
+            301 | 302 => method == "POST",
+            _ => false,
+        };
+        if becomes_get {
+            method = "GET".to_string();
+            send_body = false;
+            sent.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
+        }
+        if next.origin() != target.origin() {
+            sent.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        }
+        target = next;
     };
     let status = resp.status();
     let status_text = resp.status_text().to_string();
-    let mut out_headers = Vec::new();
-    for name in resp.headers_names() {
-        if let Some(v) = resp.header(&name) {
-            out_headers.push((name, v.to_string()));
-        }
-    }
+    let out_headers = response_headers(&resp);
     // CORS is enforced unless the build explicitly opts out for local
     // development (`--features permissive-cors`).
     #[cfg(not(feature = "permissive-cors"))]
@@ -159,6 +199,106 @@ fn perform_fetch(
         body,
         url: url.to_string(),
     })
+}
+
+fn response_headers(resp: &ureq::Response) -> Vec<(String, String)> {
+    resp.headers_names()
+        .into_iter()
+        .filter_map(|name| {
+            let value = resp.header(&name)?.to_string();
+            Some((name, value))
+        })
+        .collect()
+}
+
+/// Whether a request header may be sent cross-origin without asking first (the
+/// Fetch standard's "CORS-safelisted request-header").
+#[cfg(not(feature = "permissive-cors"))]
+fn is_safelisted_header(name: &str, value: &str) -> bool {
+    let unsafe_byte = |b: u8| (b < b' ' && b != b'\t') || b"\"():<>?@[\\]{}\x7f".contains(&b);
+    if value.len() > 128 {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "accept" => !value.bytes().any(unsafe_byte),
+        "accept-language" | "content-language" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
+        "content-type" => {
+            let essence = value.split(';').next().unwrap_or("").trim();
+            !value.bytes().any(unsafe_byte)
+                && [
+                    "application/x-www-form-urlencoded",
+                    "multipart/form-data",
+                    "text/plain",
+                ]
+                .iter()
+                .any(|allowed| essence.eq_ignore_ascii_case(allowed))
+        }
+        _ => false,
+    }
+}
+
+/// Ask the server, with `OPTIONS`, before sending anything a plain form or
+/// link could not: another method, or other headers. Redirects are not
+/// followed here, and a redirected preflight fails.
+#[cfg(not(feature = "permissive-cors"))]
+fn preflight(
+    agent: &ureq::Agent,
+    target: &Url,
+    method: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    let simple_method = matches!(method, "GET" | "HEAD" | "POST");
+    let mut names: Vec<String> = headers
+        .iter()
+        .filter(|(k, v)| !is_safelisted_header(k, v))
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    names.sort();
+    if simple_method && names.is_empty() {
+        return Ok(());
+    }
+    let mut req = agent
+        .request_url("OPTIONS", target)
+        .set("Origin", "null")
+        .set("Access-Control-Request-Method", method);
+    if !names.is_empty() {
+        req = req.set("Access-Control-Request-Headers", &names.join(","));
+    }
+    let blocked = |why: &str| Err(format!("CORS: preflight refused ({why})."));
+    let resp = match req.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(..)) => return blocked("error status"),
+        Err(e) => return Err(network_error(e)),
+    };
+    if !(200..300).contains(&resp.status()) {
+        return blocked("not a success status");
+    }
+    let granted = response_headers(&resp);
+    cors_validate(&granted)?;
+    let list = |header: &str| -> Vec<&str> {
+        granted
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(header))
+            .flat_map(|(_, v)| v.split(','))
+            .map(str::trim)
+            .collect()
+    };
+    let methods = list("access-control-allow-methods");
+    if !simple_method && !methods.iter().any(|m| *m == method || *m == "*") {
+        return blocked("method not allowed");
+    }
+    let allowed = list("access-control-allow-headers");
+    let is_allowed = |name: &String| {
+        allowed.iter().any(|h| h.eq_ignore_ascii_case(name))
+            // The wildcard never covers credentials.
+            || name != "authorization" && allowed.contains(&"*")
+    };
+    if !names.iter().all(is_allowed) {
+        return blocked("header not allowed");
+    }
+    Ok(())
 }
 
 /// CORS check. A page is a local bundle, so every http(s) request is
