@@ -45,6 +45,8 @@ mod stream;
 pub use reliability::{PendingSend, ReliabilityTracker};
 
 #[cfg(test)]
+mod gateway_tests;
+#[cfg(test)]
 mod privacy_tests;
 #[cfg(test)]
 mod tests;
