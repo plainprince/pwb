@@ -924,12 +924,25 @@ impl PageDefaults {
 
 static ACTIVE: OnceLock<RwLock<Arc<Theme>>> = OnceLock::new();
 
+// Unit tests run in parallel on one process, and several of them navigate to
+// a themed page. Keep the test override per thread so one test cannot change
+// the colours another test renders with.
+#[cfg(test)]
+thread_local! {
+    static TEST_ACTIVE: std::cell::RefCell<Option<Arc<Theme>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn active_cell() -> &'static RwLock<Arc<Theme>> {
     ACTIVE.get_or_init(|| RwLock::new(Arc::new(Theme::default_dark())))
 }
 
 /// The theme the browser is currently rendering with.
 pub fn active_theme() -> Arc<Theme> {
+    #[cfg(test)]
+    if let Some(theme) = TEST_ACTIVE.with(|cell| cell.borrow().clone()) {
+        return theme;
+    }
     active_cell()
         .read()
         .map(|guard| Arc::clone(&guard))
@@ -938,6 +951,10 @@ pub fn active_theme() -> Arc<Theme> {
 
 /// Run `f` with the active theme without cloning it.
 pub fn with_active<R>(f: impl FnOnce(&Theme) -> R) -> R {
+    #[cfg(test)]
+    if let Some(theme) = TEST_ACTIVE.with(|cell| cell.borrow().clone()) {
+        return f(&theme);
+    }
     match active_cell().read() {
         Ok(guard) => f(&guard),
         Err(_) => f(&Theme::default_dark()),
@@ -946,6 +963,9 @@ pub fn with_active<R>(f: impl FnOnce(&Theme) -> R) -> R {
 
 /// Install `theme` as the one used by layout and rendering.
 pub fn set_active(theme: Theme) {
+    #[cfg(test)]
+    TEST_ACTIVE.with(|cell| *cell.borrow_mut() = Some(Arc::new(theme)));
+    #[cfg(not(test))]
     if let Ok(mut guard) = active_cell().write() {
         *guard = Arc::new(theme);
     }

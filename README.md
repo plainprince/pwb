@@ -34,7 +34,7 @@ Once that is merged, every new clone bootstraps from both seeds with no flags. T
 
 ## What it is
 
-PlainWeb replaces legacy URLs and central search engines with peer-to-peer system protocols: `search.plain`, `register.plain`, `gossip.plain`, `nodes.plain`, `network.plain`, `chat.plain`, `help.plain`, `shortcuts.plain`, and `devtools.plain`. The `.plain` TLD is the **official** namespace. It holds the browser-shipped system pages plus the built-in content pages `welcome.plain` and `demo.plain`. The **unofficial** namespace (`.pwb`, `.non`, `.yep`, `.lam`, `.arch`, `.vio`, `.meh`, `.son`, `.isuearchbtw`, `.org`, `.net`, `.com` — [full list](docs/tlds.md)) holds user and network sites that participants claim with sparse credits.
+PlainWeb replaces legacy URLs and central search engines with peer-to-peer system protocols: `search.plain`, `register.plain`, `gossip.plain`, `nodes.plain`, `network.plain`, `chat.plain`, `blog.plain`, `help.plain`, `shortcuts.plain`, and `devtools.plain`. The `.plain` TLD is the **official** namespace. It holds the browser-shipped system pages plus the built-in content pages `welcome.plain` and `demo.plain`. The **unofficial** namespace (`.pwb`, `.non`, `.yep`, `.lam`, `.arch`, `.vio`, `.meh`, `.son`, `.isuearchbtw`, `.org`, `.net`, `.com` — [full list](docs/tlds.md)) holds user and network sites that participants claim with sparse credits.
 
 ## How PlainWeb compares to each network
 

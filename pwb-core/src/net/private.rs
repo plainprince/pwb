@@ -71,6 +71,8 @@ pub enum PrivateError {
     PublicPath(String),
     #[error("private mode needs a home directory ($HOME or %USERPROFILE%)")]
     NoHome,
+    #[error("invalid private profile path '{0}': network, device and drive-relative paths are not allowed")]
+    BadProfilePath(String),
 }
 
 /// A gateway to connect to: `host:port/<hex public key>`.
@@ -337,6 +339,37 @@ pub struct PrivateProfile {
     pub data: PathBuf,
 }
 
+/// Whether a path chosen for the private profile stays on an ordinary local
+/// drive. UNC, device and verbatim paths and drive-relative paths (`C:x`) are
+/// refused: on Windows the OS would contact a network host or device before
+/// the proxy is up.
+fn is_safe_profile_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.is_empty() || text.contains('\0') {
+        return false;
+    }
+    let is_separator = |c: char| c == '/' || c == '\\';
+    let mut chars = text.chars();
+    let (first, second) = (chars.next(), chars.next());
+    if first.is_some_and(is_separator) && second.is_some_and(is_separator) {
+        return false;
+    }
+    if text.split(is_separator).any(|part| part == "??") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let rest = if has_drive {
+        if !text[2..].starts_with(is_separator) {
+            return false;
+        }
+        &text[2..]
+    } else {
+        text.as_ref()
+    };
+    !(cfg!(windows) && rest.contains(':'))
+}
+
 /// Absolute form of `path` with `.` and `..` folded, without touching disk.
 fn normalise(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -369,11 +402,17 @@ impl PrivateProfile {
     ) -> Result<Self, PrivateError> {
         let home = home.ok_or(PrivateError::NoHome)?;
         let root = home.join(".pwb").join("private");
+        if !is_safe_profile_path(&root) {
+            return Err(PrivateError::BadProfilePath(root.display().to_string()));
+        }
         let private = normalise(&root);
         let mut public_dirs = vec![normalise(&home.join(".pwb"))];
         public_dirs.extend(env("PWB_DATA").map(|dir| normalise(Path::new(&dir))));
         let public_identity = env("PWB_IDENTITY").map(|file| normalise(Path::new(&file)));
         for path in identity.iter().chain(data.iter()) {
+            if !is_safe_profile_path(path) {
+                return Err(PrivateError::BadProfilePath(path.display().to_string()));
+            }
             let seen = normalise(path);
             if !seen.starts_with(&private)
                 && (public_identity.as_ref() == Some(&seen)
@@ -730,6 +769,46 @@ mod tests {
         assert_eq!(
             PrivateProfile::resolve(None, None, None, &env),
             Err(PrivateError::NoHome)
+        );
+    }
+
+    #[test]
+    fn the_private_profile_refuses_network_and_device_paths() {
+        let home = std::env::temp_dir().join("pwb-home-safe");
+        let env = |_: &str| None;
+        for bad in [
+            r"\\host\share\id.json",
+            "//host/share/id.json",
+            r"\\?\C:\id.json",
+            r"\\.\pipe\pwb",
+            r"\??\UNC\host\share",
+            "C:id.json",
+        ] {
+            let path = PathBuf::from(bad);
+            assert!(
+                matches!(
+                    PrivateProfile::resolve(Some(&home), Some(path.clone()), None, &env),
+                    Err(PrivateError::BadProfilePath(_))
+                ),
+                "{bad}"
+            );
+            assert!(
+                matches!(
+                    PrivateProfile::resolve(Some(&home), None, Some(path), &env),
+                    Err(PrivateError::BadProfilePath(_))
+                ),
+                "{bad}"
+            );
+        }
+        for good in [r"C:\dir\id.json", "/tmp/pwb/id.json", "relative/id.json"] {
+            let path = PathBuf::from(good);
+            assert!(
+                PrivateProfile::resolve(Some(&home), Some(path), None, &env).is_ok(),
+                "{good}"
+            );
+        }
+        assert!(
+            PrivateProfile::resolve(Some(Path::new(r"\\host\share")), None, None, &env).is_err()
         );
     }
 }
