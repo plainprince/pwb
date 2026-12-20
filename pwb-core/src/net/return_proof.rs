@@ -21,7 +21,6 @@ use rand::RngCore;
 
 use crate::crypto::PublicKey;
 
-use super::messages::NetworkMessage;
 use super::onion_transport::OnionRequest;
 
 /// How long an address stays proven.
@@ -33,9 +32,19 @@ const CHALLENGE_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_PROVEN: usize = 8192;
 const MAX_WAITING: usize = 256;
 const MAX_HELD_PER_ADDR: usize = 16;
+/// Bytes of held work one address may pin, and in total. Requests can be up
+/// to 48 KiB, so a count alone would let a flood of addresses pin hundreds of
+/// megabytes.
+const MAX_HELD_BYTES_PER_ADDR: usize = 512 * 1024;
+const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
+/// Foreign probe nonces echoed recently, so an older node cannot make two
+/// engines echo one probe at each other forever.
+const ECHO_TTL: Duration = Duration::from_secs(10);
+const MAX_RECENT_ECHOES: usize = 1024;
 
 struct Waiting<T> {
-    items: Vec<T>,
+    items: Vec<(T, usize)>,
+    bytes: usize,
     challenged: Instant,
 }
 
@@ -60,7 +69,8 @@ impl<K: Eq + Hash + Copy, T> Gate<K, T> {
     }
 
     /// Keep `item` until `key` is proven. Returns whether to challenge now.
-    fn hold(&mut self, key: K, item: T, now: Instant) -> bool {
+    /// Work over the byte budget is dropped, never stored.
+    fn hold(&mut self, key: K, item: T, size: usize, now: Instant) -> bool {
         self.waiting
             .retain(|_, w| now.saturating_duration_since(w.challenged) < WAIT_TTL);
         if self.waiting.len() >= MAX_WAITING && !self.waiting.contains_key(&key) {
@@ -69,16 +79,22 @@ impl<K: Eq + Hash + Copy, T> Gate<K, T> {
                 self.waiting.remove(&oldest);
             }
         }
+        let total: usize = self.waiting.values().map(|w| w.bytes).sum();
         let mut challenge = false;
         let waiting = self.waiting.entry(key).or_insert_with(|| {
             challenge = true;
             Waiting {
                 items: Vec::new(),
+                bytes: 0,
                 challenged: now,
             }
         });
-        if waiting.items.len() < MAX_HELD_PER_ADDR {
-            waiting.items.push(item);
+        let fits = waiting.items.len() < MAX_HELD_PER_ADDR
+            && waiting.bytes.saturating_add(size) <= MAX_HELD_BYTES_PER_ADDR
+            && total.saturating_add(size) <= MAX_HELD_BYTES;
+        if fits {
+            waiting.items.push((item, size));
+            waiting.bytes += size;
         }
         if now.saturating_duration_since(waiting.challenged) >= CHALLENGE_INTERVAL {
             waiting.challenged = now;
@@ -96,7 +112,9 @@ impl<K: Eq + Hash + Copy, T> Gate<K, T> {
             }
         }
         self.proven.insert(key, now);
-        self.waiting.remove(&key).map_or_else(Vec::new, |w| w.items)
+        self.waiting.remove(&key).map_or_else(Vec::new, |w| {
+            w.items.into_iter().map(|(item, _)| item).collect()
+        })
     }
 }
 
@@ -154,13 +172,18 @@ fn peer_nonce(local: &PublicKey, peer: &PublicKey, addr: SocketAddr) -> u64 {
 type HeldKey = ([u8; 32], u16);
 
 /// A request held back until its previous hop is proven.
-pub(crate) type HeldRequest = (OnionRequest, NetworkMessage);
+pub(crate) type HeldRequest = OnionRequest;
 
 /// Both gates of one engine.
 pub(crate) struct ReturnProofs {
     local: PublicKey,
     peers: Gate<(PublicKey, SocketAddr), HeldKey>,
+    /// Last challenge `Ping` sent to an address, whatever the signer, so a
+    /// rotation of free keys cannot remove the per-address spacing.
+    peer_challenges: HashMap<SocketAddr, Instant>,
     hops: Gate<SocketAddr, HeldRequest>,
+    /// Nonces echoed as another engine's challenge, with when.
+    recent_echoes: Vec<(u64, Instant)>,
 }
 
 /// What to do with work from an address.
@@ -175,7 +198,9 @@ impl ReturnProofs {
         Self {
             local,
             peers: Gate::new(),
+            peer_challenges: HashMap::new(),
             hops: Gate::new(),
+            recent_echoes: Vec::new(),
         }
     }
 
@@ -189,7 +214,20 @@ impl ReturnProofs {
         if self.peers.is_proven(&(peer, addr), now) {
             return Proof::Proven(key);
         }
-        let challenge = self.peers.hold((peer, addr), key, now);
+        let mut challenge = self
+            .peers
+            .hold((peer, addr), key, std::mem::size_of::<HeldKey>(), now);
+        if challenge {
+            let recent = self
+                .peer_challenges
+                .get(&addr)
+                .is_some_and(|at| now.saturating_duration_since(*at) < CHALLENGE_INTERVAL);
+            if recent {
+                challenge = false;
+            } else {
+                self.peer_challenges.insert(addr, now);
+            }
+        }
         Proof::Held(challenge.then(|| peer_nonce(&self.local, &peer, addr)))
     }
 
@@ -216,12 +254,102 @@ impl ReturnProofs {
         if self.hops.is_proven(&from, now) {
             return Proof::Proven(request);
         }
-        let challenge = self.hops.hold(from, request, now);
+        let size = serde_json::to_vec(&request.message).map_or(usize::MAX, |bytes| bytes.len());
+        let challenge = self.hops.hold(from, request, size, now);
         Proof::Held(challenge.then(|| reply_nonce(&self.local, from)))
     }
 
     /// An echoed probe carrying [`reply_nonce`]: the requests it releases.
     pub(crate) fn echo(&mut self, from: SocketAddr, now: Instant) -> Vec<HeldRequest> {
         self.hops.prove(from, now)
+    }
+
+    /// Whether a probe from another engine with `nonce` should be echoed now.
+    /// The same nonce from the same time is echoed once, so an older node that
+    /// echoes it back cannot start an endless exchange.
+    pub(crate) fn echo_foreign(&mut self, nonce: u64, now: Instant) -> bool {
+        self.recent_echoes
+            .retain(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL);
+        if self.recent_echoes.iter().any(|(seen, _)| *seen == nonce) {
+            return false;
+        }
+        if self.recent_echoes.len() >= MAX_RECENT_ECHOES {
+            self.recent_echoes.remove(0);
+        }
+        self.recent_echoes.push((nonce, now));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Keypair;
+
+    fn addr(last: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, last], 9000))
+    }
+
+    #[test]
+    fn held_work_has_a_per_address_byte_budget() {
+        let mut gate: Gate<SocketAddr, u32> = Gate::new();
+        let now = Instant::now();
+        let size = MAX_HELD_BYTES_PER_ADDR / 4;
+        for item in 0..MAX_HELD_PER_ADDR as u32 {
+            gate.hold(addr(1), item, size, now);
+        }
+        let waiting = &gate.waiting[&addr(1)];
+        assert_eq!(waiting.items.len(), 4);
+        assert_eq!(waiting.bytes, MAX_HELD_BYTES_PER_ADDR);
+        // A single item larger than the per-address budget is not stored.
+        gate.hold(addr(2), 0, MAX_HELD_BYTES_PER_ADDR + 1, now);
+        assert!(gate.waiting[&addr(2)].items.is_empty());
+    }
+
+    #[test]
+    fn held_work_has_a_total_byte_budget() {
+        let mut gate: Gate<SocketAddr, u32> = Gate::new();
+        let now = Instant::now();
+        let size = MAX_HELD_BYTES_PER_ADDR / 4;
+        for n in 0..80u8 {
+            gate.hold(addr(n), 0, size, now);
+        }
+        let total: usize = gate.waiting.values().map(|w| w.bytes).sum();
+        let stored: usize = gate.waiting.values().map(|w| w.items.len()).sum();
+        assert!(total <= MAX_HELD_BYTES, "{total}");
+        assert_eq!(stored, MAX_HELD_BYTES / size);
+    }
+
+    #[test]
+    fn foreign_probe_nonces_are_echoed_once() {
+        let mut proofs = ReturnProofs::new(Keypair::generate().public);
+        let now = Instant::now();
+        assert!(proofs.echo_foreign(42, now));
+        assert!(!proofs.echo_foreign(42, now + Duration::from_secs(1)));
+        assert!(proofs.echo_foreign(43, now + Duration::from_secs(1)));
+        assert!(proofs.echo_foreign(42, now + ECHO_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_second_signer_does_not_reset_the_ping_spacing() {
+        let mut proofs = ReturnProofs::new(Keypair::generate().public);
+        let now = Instant::now();
+        let key = ([7u8; 32], 60);
+        let first = proofs.return_key(Keypair::generate().public, addr(1), key, now);
+        assert!(matches!(first, Proof::Held(Some(_))));
+        let other = proofs.return_key(
+            Keypair::generate().public,
+            addr(1),
+            ([8u8; 32], 60),
+            now + Duration::from_millis(10),
+        );
+        assert!(matches!(other, Proof::Held(None)));
+        let later = proofs.return_key(
+            Keypair::generate().public,
+            addr(2),
+            key,
+            now + Duration::from_millis(10),
+        );
+        assert!(matches!(later, Proof::Held(Some(_))));
     }
 }

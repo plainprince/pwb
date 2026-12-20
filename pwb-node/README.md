@@ -59,6 +59,15 @@ pwb-node --host ./mysite --claim mysite.pwb
 # through the return circuit; the request names neither this node's address nor its identity
 pwb-node --bootstrap '<host:port>/<hex_pubkey>' --private-search 'term'
 
+# Private mode: no UDP socket and no direct connection; everything goes through
+# a gateway over a SOCKS5 proxy (normally Tor). Works with --search, --chat,
+# --room and --status; see docs/private-mode.md, and deploy/private-mode/ for
+# the Docker example that keeps the container isolated.
+pwb-node --private --proxy 127.0.0.1:9050 --gateway '<host>:7930/<gateway_hex>' --status
+
+# Serve private clients over TCP (put a Tor onion service in front of it)
+pwb-node --gateway-listen 127.0.0.1:7930 --gateway-max-per-ip 256
+
 # Chat with a peer from the daemon itself: an E2EE REPL over stdin that
 # replies with SendFlags::E2EE (transcripts persist under <data>/chat.json).
 # --chat-via picks the route: direct (default), onion (a three-hop circuit,

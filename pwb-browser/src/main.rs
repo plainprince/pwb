@@ -77,8 +77,8 @@ async fn main() {
     let mut debug = false;
     let mut i = 1;
 
-    // Help message
-    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+    // Help message (also before private-mode option checks, as in pwb-node).
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         print_help();
         std::process::exit(0);
     }
@@ -260,7 +260,31 @@ async fn main() {
         .or(identity_path)
         .or_else(IdentityManager::default_identity_path)
         .expect("no identity path available (set PWB_IDENTITY, or a home directory via $HOME / %USERPROFILE%)");
-    let identity = Arc::new(IdentityManager::load_or_create(&identity_path));
+    let identity = Arc::new(match &profile {
+        Some(_) => {
+            // A private start never replaces an identity it could not read.
+            if let Some(identity) = IdentityManager::load(&identity_path) {
+                identity
+            } else if identity_path.exists() {
+                eprintln!(
+                    "Error: cannot read the private identity '{}'",
+                    identity_path.display()
+                );
+                std::process::exit(1);
+            } else {
+                let identity = IdentityManager::new();
+                if let Err(error) = identity.save(&identity_path) {
+                    eprintln!(
+                        "Error: cannot write the private identity '{}': {error}",
+                        identity_path.display()
+                    );
+                    std::process::exit(1);
+                }
+                identity
+            }
+        }
+        None => IdentityManager::load_or_create(&identity_path),
+    });
     println!("  Node Identity Public Key : {}", identity.public_key());
     println!(
         "  Remote Lookups           : {} (search, content, and .pwb resolution)",

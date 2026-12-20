@@ -45,9 +45,9 @@ pwb-node --private \
 ```
 
 `--gateway` can be repeated (1 to 3, the first is preferred; or set
-`PWB_GATEWAY`). `--proxy` defaults to `127.0.0.1:9050` (or use `PWB_PROXY`). The
-proxy must be a loopback or private-range IP literal, never a name or a public
-address. `--private` can also be set with `PWB_PRIVATE=1`.
+`PWB_GATEWAY`). `--proxy` defaults to `127.0.0.1:9050`. The proxy must be a
+loopback or private-range IP literal, never a name or a public address.
+`--private` can also be set with `PWB_PRIVATE=1`.
 
 What a private node can do:
 
@@ -59,12 +59,14 @@ What a private node can do:
 | Print identity and connected gateways, then exit | `--status` |
 | Run as a daemon (room REPL, chat REPL) | no `--search` and no `--status` |
 
-Nothing else is allowed with `--private`. Options that need a direct path
-(`--connect`, `--bootstrap`, `--join`, `--stun-server`, `--listen`, `--host`,
-`--claim`, `--health-addr`, `--gateway-listen` and every unknown option) are
-refused before any file or socket is opened. `PWB_BOOTSTRAP`, `PWB_JOIN`,
-`PWB_IDENTITY` and `PWB_DATA` are ignored with a notice; the profile is
-`~/.pwb/private/{identity.json,data}`.
+`--chat-via direct`, `--no-stun`, `--no-join` and `--no-health` are accepted
+and have no effect. Everything else is refused, including options that need a
+direct path (`--connect`, `--bootstrap`, `--join`, `--stun-server`, `--listen`,
+`--host`, `--claim`, `--trust-anchor`, `--health-addr`, `--gateway-listen` and
+every unknown option). Refusals happen before any file or socket is opened.
+`PWB_BOOTSTRAP`, `PWB_JOIN`, `PWB_IDENTITY`, `PWB_DATA` and `PWB_DOMAIN_FILE`
+are ignored with a notice (the browser also ignores `PWB_STORAGE_DIR`); the
+profile is `~/.pwb/private/{identity.json,data}`.
 
 If no gateway answers within about 95 seconds the node exits with an error.
 
@@ -125,7 +127,7 @@ the log says `PlainWeb node in private mode`.
 
 ## Old nodes and compatibility
 
-Private mode adds no change to the public wire format except the new TCP
+Private mode itself adds no change to the public wire format except the new TCP
 gateway listener. An older public node cannot be a gateway until it is upgraded
 and its operator runs `--gateway-listen`. Older binaries ignore `--private` and
 `--gateway-listen` and connect publicly: **check the startup log before you

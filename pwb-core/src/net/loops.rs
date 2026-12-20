@@ -813,7 +813,13 @@ fn handle_datagram(
                     for request in held {
                         deliver_request(state, request);
                     }
-                } else if !return_proof::is_own_nonce(&state.local_key, nonce) {
+                } else if !return_proof::is_own_nonce(&state.local_key, nonce)
+                    && state
+                        .return_proofs
+                        .lock()
+                        .unwrap()
+                        .echo_foreign(nonce, Instant::now())
+                {
                     let reply = encode_punch_probe(&state.local_keypair, nonce);
                     let _ = state.outgoing_tx.try_send((from, reply));
                 }
@@ -1467,14 +1473,14 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
             // A request expecting a (large) answer waits until that hop shows
             // it can be reached, because a UDP source can be forged.
             if request.return_path.is_none() {
-                deliver_request(state, (request, message));
+                deliver_request(state, request);
                 return;
             }
-            let proof = state.return_proofs.lock().unwrap().request(
-                from,
-                (request, message),
-                Instant::now(),
-            );
+            let proof = state
+                .return_proofs
+                .lock()
+                .unwrap()
+                .request(from, request, Instant::now());
             match proof {
                 Proof::Proven(held) => deliver_request(state, held),
                 Proof::Held(Some(nonce)) => {
@@ -1490,8 +1496,9 @@ fn handle_onion_datagram(datagram: &[u8], from: SocketAddr, state: &InboundState
 }
 
 /// Hand an onion request to the application.
-fn deliver_request(state: &InboundState, (request, message): HeldRequest) {
+fn deliver_request(state: &InboundState, request: HeldRequest) {
     let sender = request.sender;
+    let message = request.message.clone();
     try_deliver(
         &mut state.onion_request_subscribers.lock().unwrap(),
         request,

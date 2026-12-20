@@ -38,8 +38,8 @@ docker compose run --rm pwb --chat <peer public key>
 
 Do not use `--entrypoint`: it drops the private flags.
 
-A one-off command uses the same identity as the running client, so stop that one
-first (`docker compose stop pwb`) before `--room` or `--chat`.
+A one-off command uses the same identity and data volume as the running client,
+so stop that one first (`docker compose stop pwb`) before any one-off command.
 
 `--search`, `--chat`, `--room` and `--status` are what a private node does.
 Options that need a direct connection (`--connect`, `--bootstrap`, `--listen`,

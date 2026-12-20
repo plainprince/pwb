@@ -502,6 +502,13 @@ fn with_attr_node(id: usize, tag: Tag, key: &str, value: &str) -> PlainNode {
 /// Build a `BrowserApp` over a live loopback node, returning the runtime so
 /// the caller can keep it (and the engine's tasks) alive for the test.
 fn build_app(bytes: &[u8]) -> Result<(BrowserApp, tokio::runtime::Runtime), PipelineError> {
+    build_app_with(bytes, PrivacyMode::Direct)
+}
+
+fn build_app_with(
+    bytes: &[u8],
+    privacy: PrivacyMode,
+) -> Result<(BrowserApp, tokio::runtime::Runtime), PipelineError> {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let kp = Keypair::generate();
     let engine = runtime.block_on(async {
@@ -544,7 +551,7 @@ fn build_app(bytes: &[u8]) -> Result<(BrowserApp, tokio::runtime::Runtime), Pipe
         chat,
         room,
         blog,
-        PrivacyMode::Direct,
+        privacy,
         runtime.handle().clone(),
         false,
     )?;
@@ -559,7 +566,11 @@ struct Harness {
 }
 
 fn harness() -> Harness {
-    let (app, runtime) = build_app(&page_bytes()).expect("app builds");
+    harness_with(PrivacyMode::Direct)
+}
+
+fn harness_with(privacy: PrivacyMode) -> Harness {
+    let (app, runtime) = build_app_with(&page_bytes(), privacy).expect("app builds");
     let mut app = app;
     // `Shell::new` restores whatever session file `$PWB_DATA`/`$HOME/.pwb`
     // holds — and other tests (and the developer's own browser) persist tabs
@@ -584,6 +595,71 @@ fn harness() -> Harness {
         app,
         _runtime: runtime,
     }
+}
+
+/// All text content of a DOM tree, joined by spaces.
+fn dom_text(node: &crate::dom::DomNode) -> String {
+    fn walk(node: &crate::dom::DomNode, out: &mut String) {
+        if let Some(text) = &node.text {
+            out.push_str(text);
+            out.push(' ');
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut out = String::new();
+    walk(node, &mut out);
+    out
+}
+
+/// All text content of a page bundle tree, joined by spaces.
+fn bundle_text(node: &PlainNode) -> String {
+    fn walk(node: &PlainNode, out: &mut String) {
+        if let Some(text) = &node.text_content {
+            out.push_str(text);
+            out.push(' ');
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut out = String::new();
+    walk(node, &mut out);
+    out
+}
+
+#[test]
+fn private_mode_says_claims_are_unavailable() {
+    let mut h = harness_with(PrivacyMode::Gateway);
+    h.app.go("register.plain?claim=example.pwb");
+    let text = dom_text(&h.app.dom_handle_render.dom.borrow().root);
+    assert!(
+        text.contains("Claims are unavailable in private mode."),
+        "{text}"
+    );
+}
+
+#[test]
+fn private_mode_refuses_the_connect_action() {
+    let mut h = harness_with(PrivacyMode::Gateway);
+    h.app.go("nodes.plain");
+    *h.app.dom_handle_render.pending_connect.borrow_mut() = Some(
+        "plain://nodes.plain?connect=127.0.0.1:9/0000000000000000000000000000000000000000000000000000000000000001"
+            .to_string(),
+    );
+    h.app.run_page_actions();
+    let receiver = h.app.pending_page.as_ref().expect("connect handled");
+    let (url, bytes) = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("result page");
+    assert_eq!(url, "nodes.plain");
+    let bundle = Bundle::deserialize(&bytes).expect("bundle");
+    let text = bundle_text(&bundle.root_node);
+    assert!(
+        text.contains("Connecting to a peer is unavailable in private mode"),
+        "{text}"
+    );
 }
 
 fn has_chrome(dom: &crate::dom::Dom) -> bool {

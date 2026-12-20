@@ -145,7 +145,7 @@ pub fn admit(
         let allowed = match origin {
             Origin::User => !private || is_safe_local_path(path),
             Origin::LocalPage => is_safe_local_path(path),
-            Origin::ListPage => explicit.is_some(),
+            Origin::ListPage => explicit.is_some() && (!private || is_safe_local_path(path)),
             Origin::BuiltinPage | Origin::RemotePage => false,
         };
         return allowed.then(|| format!("file.pwb/{path}"));
@@ -287,6 +287,21 @@ mod tests {
             admit(r"\\h\s\x.pwb", Origin::User, false, none).as_deref(),
             Some(r"file.pwb/\\h\s\x.pwb")
         );
+    }
+
+    #[test]
+    fn private_mode_list_entries_reject_network_paths() {
+        let none = |_: &str| false;
+        assert_eq!(
+            admit(r"file.pwb/\\h\s\x.pwb", Origin::ListPage, true, none),
+            None
+        );
+        assert_eq!(
+            admit("file:////h/s/x.pwb", Origin::ListPage, true, none),
+            None
+        );
+        assert!(admit("file.pwb/local/x.pwb", Origin::ListPage, true, none).is_some());
+        assert!(admit("file:////h/s/x.pwb", Origin::ListPage, false, none).is_some());
     }
 
     #[test]

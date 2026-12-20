@@ -281,6 +281,9 @@ pub fn download_target(url: &str) -> Option<Download> {
         .or_else(|| url.strip_prefix("file://"))
         .or_else(|| url.strip_prefix("plain://file.pwb/"))
         .unwrap_or(url);
+    if !crate::local_path::is_safe_local_path(path_text) {
+        return None;
+    }
     let path = Path::new(path_text);
     let bytes = std::fs::read(path).ok()?;
     let name = path

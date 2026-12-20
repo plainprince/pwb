@@ -395,9 +395,12 @@ fn print_help() {
     println!("      --proxy <ip:port>      SOCKS5 proxy, normally Tor (default: 127.0.0.1:9050;");
     println!("                              loopback or private-range address)");
     println!(
-        "                              Only --search, --chat, --room, --status, --identity and"
+        "                              --search, --chat (--chat-via direct), --room, --status,"
     );
-    println!("                              --data work with it; everything else is refused.");
+    println!(
+        "                              --identity and --data act; --no-stun, --no-join and --no-health"
+    );
+    println!("                              are accepted and ignored; everything else is refused.");
     println!();
     println!("Serving private clients:");
     println!(

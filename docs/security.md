@@ -15,8 +15,9 @@ does **not**. This document scopes the onion layer only; see
 > delivered with the originator's signature. Requests can attach a return path
 > (the earlier relays in reverse, ending at a **one-time return key**), so an
 > exit answers through the same circuit with [`NodeEngine::send_onion_reply`].
-> The request carries neither the requester's address nor its long-term onion
-> key; [what the exit can still learn](#1-the-exit-hop-sees-the-request) is
+> The return path carries neither the requester's address nor its long-term
+> onion key (an identity-signed request still names the requester as its
+> signer); [what the exit can still learn](#1-the-exit-hop-sees-the-request) is
 > listed below. The guarantees below apply to
 > messages sent through [`NodeEngine::send_onion`] or
 > [`NodeEngine::send_onion_request`]; an ordinary envelope still reveals the
@@ -221,9 +222,10 @@ Anonymity depends on path *selection*. Request paths are **not** length
 randomized: they are 3 to 5 relays chosen by swarm size and health
 (`pwb-node::privacy`). `randomize_path` pads only cover-traffic paths. If an adversary controls a large fraction of
 relays (Sybil) or holds the entry and exit positions (end-to-end collusion), it
-can deanonymize. There are **no entry guards** / fixed first hops, so the
-predecessor and traffic-confirmation attacks against random path selection remain
-in scope.
+can deanonymize. There are no long-lived **entry guards**: one entry relay is
+reused for 10 minutes and kept out of exits, but the entry can change when it
+is unusable or is also an exit. The predecessor and traffic-confirmation attacks
+against random path selection remain in scope.
 
 ### 6. No sender authentication — open participation
 

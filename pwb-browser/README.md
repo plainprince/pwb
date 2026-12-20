@@ -124,6 +124,11 @@ cargo run -p pwb-browser -- --direct mysite.pwb
 # Emit decoy onion cells at randomized intervals (opt-in; costs bandwidth)
 cargo run -p pwb-browser -- --cover-traffic welcome.plain
 
+# Private mode: no UDP socket and no direct connection; pages, search and
+# fetches go through a gateway over a SOCKS5 proxy (normally Tor). No claims,
+# hosting, page networking or onion chat; see docs/private-mode.md.
+cargo run -p pwb-browser -- --private --gateway '<host>:7930/<gateway_hex>' "search.plain?q=term"
+
 # Open an unofficial registered network domain
 cargo run -p pwb-browser -- mysite.pwb
 

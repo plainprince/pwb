@@ -1720,9 +1720,12 @@ impl NodeEngine {
         tried: &[DhPublicKey],
     ) -> Option<Vec<DhPublicKey>> {
         let exit = *original.last()?;
+        let relayed: HashSet<PublicKey> =
+            self.relay_routes.lock().unwrap().keys().copied().collect();
         let relays: Vec<DhPublicKey> = self
             .ranked_direct_keys_including_avoided()
             .iter()
+            .filter(|key| !relayed.contains(key))
             .filter_map(DhPublicKey::from_ed25519)
             .filter(|dh| *dh != exit && !tried.contains(dh))
             .collect();
@@ -2303,14 +2306,35 @@ impl NodeEngine {
     /// the current entry so that few relays learn this node's identity. The
     /// exit never changes; a swarm with no relay to spare keeps `path`.
     fn guarded_path(&self, path: &[DhPublicKey]) -> Vec<DhPublicKey> {
+        // An entry reached only through a relay can never complete the return
+        // key handshake (relayed deliveries skip it), so only direct peers
+        // may be the first hop.
+        let relayed: HashSet<PublicKey> =
+            self.relay_routes.lock().unwrap().keys().copied().collect();
         let relays: Vec<DhPublicKey> = self
             .ranked_direct_keys()
             .iter()
+            .filter(|key| !relayed.contains(key))
             .filter_map(DhPublicKey::from_ed25519)
             .collect();
         let now = Instant::now();
         let mut policy = self.entry_policy.lock().unwrap();
-        let guarded = policy.apply(path, &relays, now);
+        let mut guarded = policy.apply(path, &relays, now);
+        if let Some(first) = guarded.first().copied() {
+            if !relays.contains(&first) {
+                if let Some(entry) = relays
+                    .iter()
+                    .copied()
+                    .min_by_key(|dh| (policy.is_exit(dh, now), guarded.contains(dh)))
+                {
+                    // Keep the chosen path's other hops; replace the entry.
+                    match guarded.iter().position(|hop| *hop == entry) {
+                        Some(index) => guarded.swap(0, index),
+                        None => guarded[0] = entry,
+                    }
+                }
+            }
+        }
         if let Some(exit) = path.last() {
             policy.exit(*exit, now);
         }
