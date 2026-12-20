@@ -1,3 +1,8 @@
-target
-.git
-fuzz
+/target
+/fuzz
+/.git
+/.github
+/.freebuff*
+/.cloud-attachments*
+/demo.pwb
+/demo_site
