@@ -92,7 +92,7 @@ pub(crate) const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 const FRAGMENT_PAYLOAD: usize = MAX_DATAGRAM_SIZE - PREFIX_LEN - TAG_LEN;
 /// Maximum fragment count implied by [`MAX_MESSAGE_SIZE`].
 const MAX_FRAGMENTS: usize = MAX_MESSAGE_SIZE.div_ceil(FRAGMENT_PAYLOAD);
-/// How long incomplete reassembly state is kept.
+/// How long incomplete reassembly state is kept without a new fragment.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(30);
 /// Maximum bytes buffered across all in-progress reassemblies.
 const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
@@ -447,7 +447,8 @@ struct Partial {
     chunks: Vec<Option<Vec<u8>>>,
     received: u16,
     buffered: usize,
-    created: Instant,
+    /// When the most recent new fragment arrived; expiry counts idle time.
+    updated: Instant,
     from: SocketAddr,
 }
 
@@ -499,7 +500,7 @@ impl Reassembler {
                 chunks: vec![None; count as usize],
                 received: 0,
                 buffered: 0,
-                created: now,
+                updated: now,
                 from,
             });
             let slot = partial.chunks.get_mut(index as usize)?;
@@ -510,6 +511,7 @@ impl Reassembler {
                 *slot = Some(envelope.payload.clone());
                 partial.received += 1;
                 partial.buffered += len;
+                partial.updated = now;
                 added = len;
             }
         }
@@ -523,7 +525,7 @@ impl Reassembler {
             let oldest = self
                 .partials
                 .iter()
-                .min_by_key(|(_, p)| p.created)
+                .min_by_key(|(_, p)| p.updated)
                 .map(|(key, _)| *key)?;
             self.remove(&oldest);
         }
@@ -565,7 +567,7 @@ impl Reassembler {
         let expired: Vec<(PublicKey, u64)> = self
             .partials
             .iter()
-            .filter(|(_, p)| now.saturating_duration_since(p.created) >= REASSEMBLY_TTL)
+            .filter(|(_, p)| now.saturating_duration_since(p.updated) >= REASSEMBLY_TTL)
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
