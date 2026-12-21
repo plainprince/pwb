@@ -30,6 +30,8 @@
 | **`network.plain`** | Live node status: listen/discovery/STUN addresses, peer table, and local index/store/registry counts. |
 | **`help.plain`** | Help index linking every system domain, plus namespace, hosting, and credit rules. |
 | **`shortcuts.plain`** | Keyboard and mouse shortcut reference, linked from `help.plain`. |
+| **`chat.plain`** | Private end-to-end encrypted chats and public chat rooms (`chat.plain?room=<name>`). |
+| **`blog.plain`** | The single global feed of signed blog entries, received live. |
 
 ## Official (`.plain`) vs unofficial (TLD list) sites
 
