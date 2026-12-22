@@ -528,7 +528,11 @@ async fn run_link(context: &LinkContext, link: &Link) -> io::Result<()> {
         if answer.sender != key
             || answer.fragment.is_some()
             || !matches!(pong, Some(NetworkMessage::Pong { nonce: echoed }) if echoed == nonce)
-            || !context.replay.lock().unwrap().accept(&key, answer.seq)
+            || !context
+                .replay
+                .lock()
+                .unwrap()
+                .accept(&key, answer.seq, Instant::now())
         {
             return Err(wrong("the gateway did not prove its key"));
         }

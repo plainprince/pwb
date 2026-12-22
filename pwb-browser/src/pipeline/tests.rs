@@ -1226,6 +1226,17 @@ fn a_builtin_page_opened_at_startup_may_act() {
 }
 
 #[test]
+fn opening_the_feed_as_the_startup_target_subscribes() {
+    let mut h = harness();
+    assert!(!h.app.blog.is_subscribed());
+    h.app.set_initial_url("blog.plain");
+    assert!(
+        h.app.blog.is_subscribed(),
+        "a feed opened at startup must keep the feed and request history"
+    );
+}
+
+#[test]
 fn network_pages_cannot_claim_retheme_or_join() {
     let mut h = harness();
     let claim = format!(

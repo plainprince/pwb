@@ -6,15 +6,55 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::persist::atomic_write;
+
+/// Maximum number of artifacts held in the store; the least-recently-used
+/// entry is evicted beyond this.
+pub const MAX_ARTIFACT_ENTRIES: usize = 1024;
+/// Maximum total bytes held in the store; the least-recently-used entries are
+/// evicted beyond this.
+pub const MAX_ARTIFACT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+struct StoredArtifact {
+    bytes: Vec<u8>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct ArtifactStore {
+    entries: HashMap<ContentId, StoredArtifact>,
+    total_bytes: usize,
+}
+
+impl ArtifactStore {
+    fn evict_oldest(&mut self, keep: Option<ContentId>) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(cid, _)| Some(**cid) != keep)
+            .min_by_key(|(_, stored)| stored.last_used)
+            .map(|(cid, _)| *cid);
+        match oldest {
+            Some(cid) => {
+                if let Some(removed) = self.entries.remove(&cid) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// Content-addressed artifact store. Uses interior mutability so a host can be
 /// shared (`Arc<ArtifactHost>`) and written to at runtime — the browser stores
 /// bundles it resolves and fetches, and the federated search service stores
-/// artifacts it retrieves from peers.
+/// artifacts it retrieves from peers. Entry count and total size are bounded
+/// with least-recently-used eviction.
 pub struct ArtifactHost {
-    storage: Mutex<HashMap<ContentId, Vec<u8>>>,
+    storage: Mutex<ArtifactStore>,
     /// When set, every stored artifact is also written here as
     /// `<content-id>.pwb` and the directory is reloaded on [`Self::open`].
     dir: Option<PathBuf>,
@@ -23,7 +63,7 @@ pub struct ArtifactHost {
 impl ArtifactHost {
     pub fn new() -> Self {
         Self {
-            storage: Mutex::new(HashMap::new()),
+            storage: Mutex::new(ArtifactStore::default()),
             dir: None,
         }
     }
@@ -36,7 +76,7 @@ impl ArtifactHost {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
-        let mut storage = HashMap::new();
+        let mut storage = ArtifactStore::default();
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("pwb") {
@@ -48,7 +88,20 @@ impl ArtifactHost {
             if Bundle::deserialize(&bytes).is_err() {
                 continue; // ignore corrupt or foreign files
             }
-            storage.insert(ContentId::compute(&bytes), bytes);
+            if storage.entries.len() >= MAX_ARTIFACT_ENTRIES
+                || storage.total_bytes.saturating_add(bytes.len()) > MAX_ARTIFACT_TOTAL_BYTES
+            {
+                continue;
+            }
+            storage.total_bytes += bytes.len();
+            let content_id = ContentId::compute(&bytes);
+            storage.entries.insert(
+                content_id,
+                StoredArtifact {
+                    bytes,
+                    last_used: Instant::now(),
+                },
+            );
         }
 
         Ok(Self {
@@ -67,10 +120,34 @@ impl ArtifactHost {
         if Bundle::deserialize(&raw_bundle).is_err() {
             return Err("Invalid bundle payload");
         }
-        self.storage
-            .lock()
-            .unwrap()
-            .insert(content_id, raw_bundle.clone());
+        let incoming = raw_bundle.len();
+        if incoming > MAX_ARTIFACT_TOTAL_BYTES {
+            return Err("Artifact store is full");
+        }
+        {
+            let mut store = self.storage.lock().unwrap();
+            if let Some(previous) = store.entries.remove(&content_id) {
+                store.total_bytes = store.total_bytes.saturating_sub(previous.bytes.len());
+            }
+            while store.entries.len() >= MAX_ARTIFACT_ENTRIES {
+                if !store.evict_oldest(Some(content_id)) {
+                    return Err("Artifact store is full");
+                }
+            }
+            while store.total_bytes.saturating_add(incoming) > MAX_ARTIFACT_TOTAL_BYTES {
+                if !store.evict_oldest(Some(content_id)) {
+                    return Err("Artifact store is full");
+                }
+            }
+            store.total_bytes += incoming;
+            store.entries.insert(
+                content_id,
+                StoredArtifact {
+                    bytes: raw_bundle.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+        }
 
         if let Some(dir) = &self.dir {
             let path = dir.join(format!("{}.pwb", content_id.to_hex()));
@@ -82,15 +159,22 @@ impl ArtifactHost {
     }
 
     pub fn get(&self, content_id: &ContentId) -> Option<Vec<u8>> {
-        self.storage.lock().unwrap().get(content_id).cloned()
+        let mut store = self.storage.lock().unwrap();
+        let stored = store.entries.get_mut(content_id)?;
+        stored.last_used = Instant::now();
+        Some(stored.bytes.clone())
     }
 
     pub fn contains(&self, content_id: &ContentId) -> bool {
-        self.storage.lock().unwrap().contains_key(content_id)
+        self.storage
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(content_id)
     }
 
     pub fn len(&self) -> usize {
-        self.storage.lock().unwrap().len()
+        self.storage.lock().unwrap().entries.len()
     }
 
     /// Every hosted artifact as `(content_id, title)`, sorted by title. Used to
@@ -100,9 +184,10 @@ impl ArtifactHost {
             .storage
             .lock()
             .unwrap()
+            .entries
             .iter()
-            .map(|(cid, bytes)| {
-                let title = Bundle::deserialize(bytes)
+            .map(|(cid, stored)| {
+                let title = Bundle::deserialize(&stored.bytes)
                     .map(|b| b.title)
                     .unwrap_or_default();
                 (*cid, title)
@@ -113,7 +198,7 @@ impl ArtifactHost {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.storage.lock().unwrap().is_empty()
+        self.storage.lock().unwrap().entries.is_empty()
     }
 }
 

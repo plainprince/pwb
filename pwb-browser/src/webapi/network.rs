@@ -10,7 +10,8 @@ use crate::webapi::state::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::header::{HeaderValue, ORIGIN};
@@ -24,6 +25,45 @@ const NETWORK_ERROR: &str = "NetworkError: request failed";
 
 /// How long a WebSocket server may take to answer the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent WebSocket connections for one page.
+const MAX_WS_SOCKETS: usize = 16;
+/// Maximum queued outbound messages per connection.
+const MAX_WS_OUTBOUND: usize = 256;
+/// Maximum queued async events for one page.
+const MAX_ASYNC_EVENTS: usize = 512;
+
+fn push_event(queue: &Mutex<VecDeque<AsyncEvent>>, event: AsyncEvent) {
+    let mut q = queue.lock().unwrap();
+    if q.len() >= MAX_ASYNC_EVENTS {
+        q.pop_front();
+    }
+    q.push_back(event);
+}
+
+fn push_ws_event(
+    queue: &Mutex<VecDeque<AsyncEvent>>,
+    cancel: Option<&AtomicBool>,
+    event: AsyncEvent,
+) {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return;
+    }
+    push_event(queue, event);
+}
+
+/// Removes a connection's bookkeeping when its thread exits.
+struct WsCleanup {
+    id: u64,
+    active: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    outbound: Arc<Mutex<HashMap<u64, VecDeque<WsOutbound>>>>,
+}
+
+impl Drop for WsCleanup {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+        self.outbound.lock().unwrap().remove(&self.id);
+    }
+}
 
 fn network_error(detail: impl std::fmt::Display) -> String {
     eprintln!("page network request failed: {detail}");
@@ -95,10 +135,7 @@ pub fn spawn_fetch(
     let policy = state.net_policy.clone();
     std::thread::spawn(move || {
         let result = perform_fetch(&policy, &url, &method, &headers, &body);
-        queue
-            .lock()
-            .unwrap()
-            .push_back(AsyncEvent::Fetch { id, result });
+        push_event(&queue, AsyncEvent::Fetch { id, result });
     });
 }
 
@@ -331,54 +368,119 @@ pub(super) fn cors_validate(headers: &[(String, String)]) -> Result<(), String> 
 /// `__pwb_wsOnEvent`.
 pub fn ws_open(state: &WebApiState, url: &str) -> u64 {
     let id = next_op_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state.ws_cancel.lock().unwrap();
+        if active.len() >= MAX_WS_SOCKETS {
+            drop(active);
+            push_event(
+                &state.async_queue,
+                AsyncEvent::Ws {
+                    id,
+                    event: WsEvent::Error("too many open WebSockets".to_string()),
+                },
+            );
+            push_event(
+                &state.async_queue,
+                AsyncEvent::Ws {
+                    id,
+                    event: WsEvent::Close,
+                },
+            );
+            return id;
+        }
+        active.insert(id, Arc::clone(&cancel));
+    }
+    state
+        .ws_outbound
+        .lock()
+        .unwrap()
+        .insert(id, VecDeque::new());
     let url = url.to_string();
     let queue = state.async_queue.clone();
     let outbound = state.ws_outbound.clone();
+    let active = state.ws_cancel.clone();
     let policy = state.net_policy.clone();
     std::thread::spawn(move || {
+        let _cleanup = WsCleanup {
+            id,
+            active: Arc::clone(&active),
+            outbound: Arc::clone(&outbound),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let mut ws = match ws_connect(&policy, &url) {
             Ok(ws) => ws,
             Err(e) => {
-                queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                    id,
-                    event: WsEvent::Error(e),
-                });
-                queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                    id,
-                    event: WsEvent::Close,
-                });
+                push_ws_event(
+                    &queue,
+                    Some(&cancel),
+                    AsyncEvent::Ws {
+                        id,
+                        event: WsEvent::Error(e),
+                    },
+                );
+                push_ws_event(
+                    &queue,
+                    Some(&cancel),
+                    AsyncEvent::Ws {
+                        id,
+                        event: WsEvent::Close,
+                    },
+                );
                 return;
             }
         };
         // Poll the outbound queue while `read()` blocks on a short timeout so
         // `send()`/`close()` from the main thread are noticed promptly.
         set_read_timeout(ws.get_mut(), Duration::from_millis(50));
-        queue.lock().unwrap().push_back(AsyncEvent::Ws {
-            id,
-            event: WsEvent::Open,
-        });
+        push_ws_event(
+            &queue,
+            Some(&cancel),
+            AsyncEvent::Ws {
+                id,
+                event: WsEvent::Open,
+            },
+        );
         loop {
-            if drain_outbound(&outbound, &queue, &mut ws, id) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = ws.close(None);
+                break;
+            }
+            if drain_outbound(&outbound, &queue, &mut ws, id, Some(&cancel)) {
                 break;
             }
             match ws.read() {
                 Ok(tungstenite::Message::Text(t)) => {
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Message(t.to_string()),
-                    });
+                    push_ws_event(
+                        &queue,
+                        Some(&cancel),
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Message(t.to_string()),
+                        },
+                    );
                 }
                 Ok(tungstenite::Message::Binary(b)) => {
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Message(String::from_utf8_lossy(&b).to_string()),
-                    });
+                    push_ws_event(
+                        &queue,
+                        Some(&cancel),
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Message(String::from_utf8_lossy(&b).to_string()),
+                        },
+                    );
                 }
                 Ok(tungstenite::Message::Close(_)) => {
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Close,
-                    });
+                    push_ws_event(
+                        &queue,
+                        Some(&cancel),
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Close,
+                        },
+                    );
                     break;
                 }
                 Ok(tungstenite::Message::Ping(_)) | Ok(tungstenite::Message::Pong(_)) => {
@@ -392,14 +494,22 @@ pub fn ws_open(state: &WebApiState, url: &str) -> u64 {
                     // Read timeout — loop again to check the outbound queue.
                 }
                 Err(e) => {
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Error(network_error(e)),
-                    });
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Close,
-                    });
+                    push_ws_event(
+                        &queue,
+                        Some(&cancel),
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Error(network_error(e)),
+                        },
+                    );
+                    push_ws_event(
+                        &queue,
+                        Some(&cancel),
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Close,
+                        },
+                    );
                     break;
                 }
             }
@@ -453,6 +563,7 @@ fn drain_outbound(
     queue: &Mutex<VecDeque<AsyncEvent>>,
     ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
     id: u64,
+    cancel: Option<&AtomicBool>,
 ) -> bool {
     let msgs: Vec<WsOutbound> = {
         let mut out = outbound.lock().unwrap();
@@ -464,13 +575,20 @@ fn drain_outbound(
     };
     let mut closing = false;
     for msg in msgs {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            break;
+        }
         match msg {
             WsOutbound::Send(data) => {
                 if let Err(e) = ws.send(tungstenite::Message::Text(data)) {
-                    queue.lock().unwrap().push_back(AsyncEvent::Ws {
-                        id,
-                        event: WsEvent::Error(network_error(e)),
-                    });
+                    push_ws_event(
+                        queue,
+                        cancel,
+                        AsyncEvent::Ws {
+                            id,
+                            event: WsEvent::Error(network_error(e)),
+                        },
+                    );
                 }
             }
             WsOutbound::Close => {
@@ -482,10 +600,14 @@ fn drain_outbound(
     if closing {
         // The close frame may or may not be echoed back as a read result;
         // report `close` ourselves so the JS side always sees it.
-        queue.lock().unwrap().push_back(AsyncEvent::Ws {
-            id,
-            event: WsEvent::Close,
-        });
+        push_ws_event(
+            queue,
+            cancel,
+            AsyncEvent::Ws {
+                id,
+                event: WsEvent::Close,
+            },
+        );
     }
     closing
 }
@@ -510,24 +632,28 @@ fn set_read_timeout(
 
 /// Queue a `send()` for the connection's background thread.
 pub fn ws_send(state: &WebApiState, id: u64, data: &str) {
-    state
-        .ws_outbound
-        .lock()
-        .unwrap()
-        .entry(id)
-        .or_default()
-        .push_back(WsOutbound::Send(data.to_string()));
+    if !state.ws_cancel.lock().unwrap().contains_key(&id) {
+        return;
+    }
+    let mut out = state.ws_outbound.lock().unwrap();
+    let queue = out.entry(id).or_default();
+    if queue.len() >= MAX_WS_OUTBOUND {
+        queue.pop_front();
+    }
+    queue.push_back(WsOutbound::Send(data.to_string()));
 }
 
 /// Ask the connection's background thread to close the socket.
 pub fn ws_close(state: &WebApiState, id: u64) {
-    state
-        .ws_outbound
-        .lock()
-        .unwrap()
-        .entry(id)
-        .or_default()
-        .push_back(WsOutbound::Close);
+    if !state.ws_cancel.lock().unwrap().contains_key(&id) {
+        return;
+    }
+    let mut out = state.ws_outbound.lock().unwrap();
+    let queue = out.entry(id).or_default();
+    if queue.len() >= MAX_WS_OUTBOUND {
+        queue.pop_front();
+    }
+    queue.push_back(WsOutbound::Close);
 }
 
 #[cfg(all(test, not(feature = "permissive-cors")))]
@@ -657,6 +783,10 @@ mod tests {
     #[test]
     fn ws_send_and_ws_close_queue_outbound_messages() {
         let state = WebApiState::new();
+        state.ws_cancel.lock().unwrap().insert(
+            5,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         ws_send(&state, 5, "hello");
         ws_close(&state, 5);
         let mut guard = state.ws_outbound.lock().unwrap();
@@ -666,6 +796,17 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert!(matches!(&queued[0], WsOutbound::Send(data) if data == "hello"));
         assert!(matches!(queued[1], WsOutbound::Close));
+        // A closed/unknown id is a no-op and never creates a queue entry.
+        drop(guard);
+        ws_send(&state, 99, "ignored");
+        assert!(!state.ws_outbound.lock().unwrap().contains_key(&99));
+        // Resetting the page closes all sockets and clears queued state.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.ws_cancel.lock().unwrap().insert(6, cancel.clone());
+        state.close_all_ws();
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(state.ws_outbound.lock().unwrap().is_empty());
+        assert!(state.ws_cancel.lock().unwrap().is_empty());
     }
 
     /// A connected socket pair wrapped as raw websockets (no handshake): the
@@ -695,7 +836,7 @@ mod tests {
         )]));
         let queue = Mutex::new(VecDeque::new());
         assert!(
-            !drain_outbound(&outbound, &queue, &mut ws, 7),
+            !drain_outbound(&outbound, &queue, &mut ws, 7, None),
             "a queued send does not stop the reader"
         );
         match peer_ws.read() {
@@ -708,7 +849,7 @@ mod tests {
             7,
             VecDeque::from([WsOutbound::Send("bye".to_string()), WsOutbound::Close]),
         );
-        assert!(drain_outbound(&outbound, &queue, &mut ws, 7));
+        assert!(drain_outbound(&outbound, &queue, &mut ws, 7, None));
         match peer_ws.read() {
             Ok(tungstenite::Message::Text(text)) => assert_eq!(text, "bye"),
             other => panic!("remaining send flushes before close, got {other:?}"),

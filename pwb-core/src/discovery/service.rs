@@ -16,7 +16,7 @@ use super::constants::{
     ADDR_REBIND_GRACE, BEACON_INTERVAL, BEACON_MAX_AGE, BEACON_SIZE, BROADCAST_ADDR,
     BROADCAST_ADDR_V6, DISCOVERY_PORT, MULTICAST_GROUP, MULTICAST_GROUP_V6,
 };
-use super::error::DiscoveryError;
+use super::error::{BeaconError, DiscoveryError};
 
 /// Discovery addressing and timing configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,54 @@ impl Default for DiscoveryConfig {
     }
 }
 
+/// Hard cap on peers a discovery table may hold; beyond this the stalest entry
+/// is evicted so a beacon flood cannot grow the shared engine table without
+/// bound.
+const MAX_DISCOVERY_PEERS: usize = 1024;
+/// Beacon tokens per source IP per second.
+const BEACON_RATE_PER_SOURCE: f64 = 8.0;
+/// Beacon burst per source IP.
+const BEACON_BURST_PER_SOURCE: f64 = 16.0;
+/// Maximum tracked source IPs in the beacon limiter.
+const MAX_BEACON_SOURCES: usize = 4096;
+
+struct BeaconLimiter {
+    buckets: HashMap<IpAddr, (f64, Instant)>,
+}
+
+impl BeaconLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn accept(&mut self, source: IpAddr, now: Instant) -> bool {
+        if !self.buckets.contains_key(&source) && self.buckets.len() >= MAX_BEACON_SOURCES {
+            if let Some(oldest) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(ip, _)| *ip)
+            {
+                self.buckets.remove(&oldest);
+            }
+        }
+        let entry = self
+            .buckets
+            .entry(source)
+            .or_insert((BEACON_BURST_PER_SOURCE, now));
+        let elapsed = now.saturating_duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * BEACON_RATE_PER_SOURCE).min(BEACON_BURST_PER_SOURCE);
+        entry.1 = now;
+        if entry.0 < 1.0 {
+            return false;
+        }
+        entry.0 -= 1.0;
+        true
+    }
+}
+
 /// LAN discovery service: signed beacon announce + validated receive/merge.
 pub struct DiscoveryService {
     /// IPv4 socket: broadcast + administratively scoped multicast fanout.
@@ -56,6 +104,7 @@ pub struct DiscoveryService {
     keypair: Keypair,
     config: DiscoveryConfig,
     peer_table: Arc<Mutex<HashMap<PublicKey, PeerInfo>>>,
+    beacon_limiter: Mutex<BeaconLimiter>,
 }
 
 /// Bind the IPv6 discovery socket on `port`.
@@ -135,6 +184,7 @@ impl DiscoveryService {
             keypair,
             config,
             peer_table,
+            beacon_limiter: Mutex::new(BeaconLimiter::new()),
         })
     }
 
@@ -298,6 +348,16 @@ impl DiscoveryService {
         now_unix: u64,
         now: Instant,
     ) -> Result<PublicKey, DiscoveryError> {
+        // Rate limit per source before decoding so a spoofed-source beacon
+        // flood cannot force unbounded signature work or table merges.
+        if !self
+            .beacon_limiter
+            .lock()
+            .unwrap()
+            .accept(from.ip(), Instant::now())
+        {
+            return Err(DiscoveryError::Beacon(BeaconError::BadMagic));
+        }
         let beacon = Beacon::decode(raw)?;
         beacon.verify(now_unix, self.config.max_age)?;
         self.merge(&beacon, from, now);
@@ -316,6 +376,18 @@ impl DiscoveryService {
         }
         let addr = SocketAddr::new(from.ip(), beacon.listen_port);
         let mut table = self.peer_table.lock().unwrap();
+        if !table.contains_key(&beacon.public_key) && table.len() >= MAX_DISCOVERY_PEERS {
+            let oldest = table
+                .iter()
+                .min_by_key(|(_, info)| info.last_seen)
+                .map(|(key, _)| *key);
+            match oldest {
+                Some(key) => {
+                    table.remove(&key);
+                }
+                None => return,
+            }
+        }
         match table.entry(beacon.public_key) {
             Entry::Vacant(slot) => {
                 slot.insert(PeerInfo {

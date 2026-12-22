@@ -20,6 +20,7 @@ pub mod peers;
 pub mod persist;
 pub mod privacy;
 pub mod relay;
+pub mod reply_guard;
 pub mod room;
 pub mod search;
 pub mod seed;

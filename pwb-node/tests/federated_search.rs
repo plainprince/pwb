@@ -316,18 +316,38 @@ async fn test_fetch_rejects_artifacts_that_do_not_match_the_requested_content_id
         "mismatched bytes must not be indexed under the requested content id"
     );
 
-    // The same bytes addressed by their real content id are accepted.
+    // An unsolicited response with no pending fetch is dropped (finding 8).
     engine_a
         .send_to(
             &kp_b.public,
             NetworkMessage::ArtifactResponse {
                 content_id: wrong_cid,
-                bundle_bytes: wrong_bytes,
+                bundle_bytes: wrong_bytes.clone(),
             },
         )
-        .expect("A sends correctly addressed artifact");
-
+        .expect("A sends unsolicited correctly addressed artifact");
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !service_b.host().contains(&wrong_cid),
+        "unsolicited artifact response is ignored"
+    );
+
+    // During a real pending fetch, the same bytes are accepted and cached.
+    let fetch_service = service_b.clone();
+    let fetch_cid = wrong_cid;
+    let fetch = tokio::spawn(async move { fetch_service.fetch(&fetch_cid).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine_a
+        .send_to(
+            &kp_b.public,
+            NetworkMessage::ArtifactResponse {
+                content_id: wrong_cid,
+                bundle_bytes: wrong_bytes.clone(),
+            },
+        )
+        .expect("A answers the pending fetch");
+    let fetched = fetch.await.expect("fetch task joins");
+    assert_eq!(fetched.as_deref(), Some(wrong_bytes.as_slice()));
     assert!(service_b.host().contains(&wrong_cid));
 
     engine_a.stop().await;

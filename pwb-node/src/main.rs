@@ -1471,6 +1471,7 @@ async fn main() {
     let system_host = Arc::clone(&host);
     let system_registry = Arc::clone(&registry);
     let system_engine = engine.clone();
+    let system_reply_guard = pwb_node::reply_guard::ReplyGuard::new();
     let system_handle = tokio::spawn(async move {
         let mut inbound = system_engine.subscribe();
         while let Some((from, message)) = inbound.recv().await {
@@ -1480,12 +1481,17 @@ async fn main() {
             ) {
                 continue;
             }
+            let is_fetch = matches!(message, NetworkMessage::FetchArtifact { .. });
+            let client = system_engine.gateway_client_at(from).is_some();
             // A private client's fetch is the federation service's job: an
             // empty "not held here" from this responder would end the client's
             // wait before the swarm lookup made for it has answered.
-            if matches!(message, NetworkMessage::FetchArtifact { .. })
-                && system_engine.gateway_client_at(from).is_some()
-            {
+            if is_fetch && client {
+                continue;
+            }
+            // Direct replies are rate limited per source, and a large artifact
+            // reply needs a known verified peer (not a spoofed source).
+            if !system_reply_guard.allow(from, std::time::Instant::now()) {
                 continue;
             }
             let registry = system_registry.lock().unwrap();
@@ -1497,6 +1503,18 @@ async fn main() {
                 system_ledger.balance(),
             );
             if let Some(response) = handler.handle_message(message) {
+                if is_fetch {
+                    let len = serde_json::to_vec(&response)
+                        .map(|bytes| bytes.len())
+                        .unwrap_or(usize::MAX);
+                    if !pwb_node::reply_guard::ReplyGuard::small_or_proven(
+                        &system_engine,
+                        from,
+                        len,
+                    ) {
+                        continue;
+                    }
+                }
                 let _ = system_engine.send_to_addr(from, response);
             }
         }

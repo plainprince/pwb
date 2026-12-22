@@ -711,6 +711,16 @@ impl BrowserApp {
     /// shell around the already-resolved page. Called once by `main` after the
     /// app is built (the initial bundle is resolved before the window exists).
     pub fn set_initial_url(&mut self, url: &str) {
+        // A feed opened directly as the startup target is a subscription too:
+        // `navigate_to` subscribes on later visits, but the first page was
+        // resolved before this call, so without this the composer would refuse
+        // posts and the sync request would never go out. The version bump
+        // makes the next tick re-render with the subscribed feed.
+        if is_blog_target(url) {
+            if let Err(error) = self.blog.subscribe() {
+                eprintln!("[Blog] Cannot subscribe: {error}");
+            }
+        }
         if url.starts_with("file.pwb/") {
             self.set_page_origin(Origin::LocalPage);
         } else if is_builtin_address(url) {

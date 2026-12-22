@@ -45,7 +45,13 @@ use tokio::task::JoinSet;
 use crate::credit::{CreditLedger, CreditMinter, IndexReceipt, QueryReceipt};
 use crate::host::ArtifactHost;
 use crate::privacy::{self, PrivacyError};
+use crate::reply_guard::ReplyGuard;
 use crate::search::{self, SearchEngine, SearchResult};
+
+/// Maximum postings one publisher may add to this shard.
+const MAX_POSTINGS_PER_PEER: usize = 10_000;
+/// Upper bound on tracked publishers in the per-peer posting quota.
+const MAX_POSTING_PUBLISHERS: usize = 4096;
 
 /// Replication factor: a term's postings are written to this many XOR-closest
 /// nodes (self included when it is responsible).
@@ -286,6 +292,10 @@ pub struct DistributedSearch {
     ledger: Arc<CreditLedger>,
     pending_queries: Mutex<HashMap<u64, mpsc::UnboundedSender<NetworkMessage>>>,
     pending_fetches: Mutex<HashMap<ContentId, PendingFetch>>,
+    /// Postings accepted per publisher for this shard.
+    peer_postings: Mutex<HashMap<PublicKey, usize>>,
+    /// Rate and size guard for direct UDP replies.
+    reply_guard: ReplyGuard,
     on_behalf: Arc<OnBehalf>,
     next_query_id: AtomicU64,
     /// Whether the peer table was announced ahead of a private query.
@@ -324,6 +334,8 @@ impl DistributedSearch {
             ledger,
             pending_queries: Mutex::new(HashMap::new()),
             pending_fetches: Mutex::new(HashMap::new()),
+            peer_postings: Mutex::new(HashMap::new()),
+            reply_guard: ReplyGuard::new(),
             next_query_id: AtomicU64::new(1),
             announced_for_private: AtomicBool::new(false),
             auto_fetch: true,
@@ -487,6 +499,30 @@ impl DistributedSearch {
         }
     }
 
+    /// Whether this node is one of the [`SHARD_REPLICATION`] responsible nodes
+    /// for `term`'s shard. Unresponsible shard writes are refused so a peer
+    /// cannot grow every node's index with arbitrary terms.
+    fn is_responsible_for(&self, term: &str) -> bool {
+        let target = search::shard_id(term);
+        self.responsible_nodes(&target)
+            .iter()
+            .any(|(key, _)| *key == self.keypair.public)
+    }
+
+    /// Consume `count` postings from `publisher`'s per-peer quota.
+    fn within_postings_quota(&self, publisher: &PublicKey, count: usize) -> bool {
+        let mut quotas = self.peer_postings.lock().unwrap();
+        if !quotas.contains_key(publisher) && quotas.len() >= MAX_POSTING_PUBLISHERS {
+            return false;
+        }
+        let used = quotas.entry(*publisher).or_insert(0);
+        if used.saturating_add(count) > MAX_POSTINGS_PER_PEER {
+            return false;
+        }
+        *used += count;
+        true
+    }
+
     /// The [`SHARD_REPLICATION`] nodes (self + live DHT contacts) XOR-closest
     /// to `target`.
     ///
@@ -555,7 +591,10 @@ impl DistributedSearch {
                 publisher,
                 signature,
             } => {
-                if signature.verify(&publisher, &posting_sign_message(&posting, &publisher)) {
+                if signature.verify(&publisher, &posting_sign_message(&posting, &publisher))
+                    && self.is_responsible_for(&posting.term)
+                    && self.within_postings_quota(&publisher, 1)
+                {
                     self.index.record_posting(&posting);
                 }
             }
@@ -574,6 +613,9 @@ impl DistributedSearch {
                 // the base signature again so this service never trusts an
                 // unverified batch, and only store the excerpt when it was
                 // actually signed by the publisher.
+                if postings.len() > POSTINGS_BATCH_MAX {
+                    return;
+                }
                 if signature.verify(&publisher, &postings_sign_message(&postings, &publisher)) {
                     let snippet_ok = !snippet.is_empty()
                         && snippet_signature.is_some_and(|snippet_signature| {
@@ -582,12 +624,18 @@ impl DistributedSearch {
                                 &postings_snippet_sign_message(&postings, &snippet, &publisher),
                             )
                         });
+                    let mut accepted = Vec::new();
                     for posting in &postings {
-                        self.index.record_posting(posting);
+                        if self.is_responsible_for(&posting.term)
+                            && self.within_postings_quota(&publisher, 1)
+                        {
+                            self.index.record_posting(posting);
+                            accepted.push(posting.clone());
+                        }
                     }
-                    if snippet_ok {
+                    if snippet_ok && !accepted.is_empty() {
                         self.index.record_snippets(
-                            postings
+                            accepted
                                 .iter()
                                 .map(|posting| (posting.content_id, snippet.as_str())),
                         );
@@ -604,6 +652,10 @@ impl DistributedSearch {
                 challenge,
                 sender_signature,
             } if self.serve_direct_queries => {
+                let client = self.engine.gateway_client_at(from);
+                if client.is_none() && !self.reply_guard.allow(from, Instant::now()) {
+                    return;
+                }
                 // Only a request whose challenge was chosen and signed by a
                 // peer can back a credit mint. Without this check the serving
                 // node could record a nonce it invented for itself.
@@ -628,9 +680,37 @@ impl DistributedSearch {
             // the source address is an authenticated peer.
             NetworkMessage::GossipAnnounce { content_id, .. } => {
                 if self.auto_fetch && !self.host.contains(&content_id) {
-                    let _ = self
-                        .engine
-                        .send_to_addr(from, NetworkMessage::FetchArtifact { content_id });
+                    let first = {
+                        let mut pending = self.pending_fetches.lock().unwrap();
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            pending.entry(content_id)
+                        {
+                            let (done, _) = broadcast::channel(1);
+                            entry.insert(PendingFetch {
+                                done,
+                                asked: 1,
+                                missed: HashSet::new(),
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if first {
+                        let _ = self
+                            .engine
+                            .send_to_addr(from, NetworkMessage::FetchArtifact { content_id });
+                        let service = Arc::clone(self);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(service.engine.timeout(ON_BEHALF_FETCH_TIMEOUT))
+                                .await;
+                            if let Some(fetch) =
+                                service.pending_fetches.lock().unwrap().remove(&content_id)
+                            {
+                                let _ = fetch.done.send(None);
+                            }
+                        });
+                    }
                 }
             }
 
@@ -639,7 +719,18 @@ impl DistributedSearch {
             // direct probe cannot confirm what it has cached.
             NetworkMessage::FetchArtifact { content_id } if self.serve_direct_artifacts => {
                 let client = self.engine.gateway_client_at(from);
+                if client.is_none() && !self.reply_guard.allow(from, Instant::now()) {
+                    return;
+                }
                 if let Some(bytes) = self.host.get(&content_id) {
+                    // An unproven source gets only a small response, so a
+                    // spoofed request cannot bounce a large artifact at a
+                    // victim. A connected gateway client is not spoofable.
+                    if client.is_none()
+                        && !ReplyGuard::small_or_proven(&self.engine, from, bytes.len())
+                    {
+                        return;
+                    }
                     // Meter the bytes actually sent; they back future mints.
                     // Serving a private client earns nothing.
                     if client.is_none() {
@@ -678,6 +769,16 @@ impl DistributedSearch {
                 content_id,
                 bundle_bytes,
             } if !bundle_bytes.is_empty() => {
+                // Only answer an in-flight fetch. An unsolicited response could
+                // otherwise fill the artifact store and index without quota.
+                if !self
+                    .pending_fetches
+                    .lock()
+                    .unwrap()
+                    .contains_key(&content_id)
+                {
+                    return;
+                }
                 if ContentId::compute(&bundle_bytes) != content_id {
                     return;
                 }
@@ -707,6 +808,12 @@ impl DistributedSearch {
         challenge: [u8; 32],
     ) {
         let response = self.build_shard_response(term, query_id, challenge);
+        let len = serde_json::to_vec(&response)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if !ReplyGuard::small_or_proven(&self.engine, from, len) {
+            return;
+        }
         let _ = self.engine.send_to_addr(from, response);
     }
 

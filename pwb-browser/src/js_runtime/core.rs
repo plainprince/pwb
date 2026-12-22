@@ -123,10 +123,10 @@ impl DomHandle {
         *self.pending_blog.borrow_mut() = None;
         self.scroll_to_bottom.borrow_mut().clear();
         self.page_errors.borrow_mut().clear();
-        // A new WebApiState drops the old async queue, WebSocket outbound
-        // queues, session storage, and detached nodes. Background threads that
-        // still hold a clone deliver into the old queue, which the new page
-        // never drains.
+        // Close every open WebSocket (its background thread checks the cancel
+        // flag and exits), then replace the page state so old queues, session
+        // storage, and detached nodes are dropped.
+        self.web.close_all_ws();
         let net_policy = self.web.net_policy.clone();
         self.web = WebApiState::new();
         self.web.net_policy = net_policy;

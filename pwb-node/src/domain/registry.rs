@@ -254,6 +254,34 @@ impl DomainRegistry {
         Ok(())
     }
 
+    /// Shared claim validation used by normal gossip and registry sync:
+    /// canonical domain syntax, reserved/unofficial namespace, future-epoch
+    /// bound, and the current rolling price (free only for an owner re-point).
+    pub fn validate_claim_fields(
+        &self,
+        domain: &str,
+        owner: &PublicKey,
+        credits_spent: u64,
+        registered_at_epoch: u64,
+        now: u64,
+        max_epoch_skew: u64,
+    ) -> bool {
+        if domain.is_empty() || domain != domain.trim().to_lowercase() {
+            return false;
+        }
+        if is_reserved_system_domain(domain) || !is_unofficial_domain(domain) {
+            return false;
+        }
+        if registered_at_epoch == 0 || registered_at_epoch > now.saturating_add(max_epoch_skew) {
+            return false;
+        }
+        let owner_update = self
+            .records
+            .get(domain)
+            .is_some_and(|record| record.owner == *owner);
+        owner_update || credits_spent >= self.claim_cost()
+    }
+
     /// Credits this owner has already spent through attested claims, derived
     /// from the live funded records rather than a side table. Because the
     /// funding travels on the records themselves, this accounting survives

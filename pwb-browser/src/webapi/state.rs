@@ -6,8 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Per-origin localStorage limits.
+pub(crate) const MAX_STORAGE_KEY_BYTES: usize = 256;
+pub(crate) const MAX_STORAGE_VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STORAGE_TOTAL_BYTES: usize = 5 * 1024 * 1024;
 
 // JS callbacks (timer callbacks, promise resolvers) are NOT stored here as
 // Rust values — the JS wrapper keeps them in global registries
@@ -81,6 +86,8 @@ pub struct WebApiState {
     pub async_queue: Arc<Mutex<VecDeque<AsyncEvent>>>,
     /// Outbound WebSocket messages waiting for each connection's thread.
     pub(crate) ws_outbound: Arc<Mutex<HashMap<u64, VecDeque<WsOutbound>>>>,
+    /// Per-connection cancel flags; setting one closes that socket.
+    pub(crate) ws_cancel: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     /// Where `fetch` and `WebSocket` may connect.
     pub(crate) net_policy: NetPolicy,
     local_loaded: Rc<Cell<bool>>,
@@ -95,6 +102,7 @@ impl WebApiState {
             detached: Rc::new(RefCell::new(HashMap::new())),
             async_queue: Arc::new(Mutex::new(VecDeque::new())),
             ws_outbound: Arc::new(Mutex::new(HashMap::new())),
+            ws_cancel: Arc::new(Mutex::new(HashMap::new())),
             net_policy: NetPolicy::default(),
             local_loaded: Rc::new(Cell::new(false)),
         }
@@ -116,6 +124,7 @@ impl WebApiState {
     }
 
     pub(super) fn save_local(&self) {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
         let path = self.storage_path.borrow().clone();
         if let Some(path) = path {
             let map = self.local_storage.borrow();
@@ -123,9 +132,27 @@ impl WebApiState {
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                let _ = std::fs::write(&path, text);
+                let unique = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+                let tmp =
+                    path.with_extension(format!("json.tmp.{}.{}", std::process::id(), unique));
+                if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
+    }
+
+    /// Close every open WebSocket and drop queued events for this page.
+    pub(crate) fn close_all_ws(&self) {
+        {
+            let active = self.ws_cancel.lock().unwrap();
+            for cancel in active.values() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.ws_cancel.lock().unwrap().clear();
+        self.ws_outbound.lock().unwrap().clear();
+        self.async_queue.lock().unwrap().clear();
     }
 }
 

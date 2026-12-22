@@ -34,7 +34,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pwb_core::crypto::{ContentId, Keypair, PublicKey};
 use pwb_core::discovery::unix_time;
@@ -59,6 +59,7 @@ use crate::ledger::{
     DEFAULT_QUORUM_K,
 };
 use crate::privacy::{self, PrivacyError};
+use crate::reply_guard::{ReplyGuard, SMALL_REPLY_LIMIT};
 
 /// How long a remote `.pwb` name resolution waits for a peer to answer.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -83,6 +84,19 @@ pub const MAX_SEEN_CLAIMS: usize = 10_000;
 /// certificate is safe (the receiver refuses unfunded citations), so dropping
 /// the excess is preferable to unbounded memory.
 pub const MAX_FUNDING_CERTIFICATES: usize = 4096;
+
+/// Upper bound on records accepted from one registry-sync response.
+pub const MAX_SYNC_RECORDS: usize = 256;
+/// Records included in a sync reply to an unproven source.
+const UNPROVEN_SYNC_RECORDS: usize = 8;
+/// Pricing observations may be stamped at most this many epochs ahead.
+const MAX_PRICING_FUTURE_EPOCHS: u64 = 1;
+/// Plausible metric bounds for a single pricing observation.
+const MAX_PRICING_REGISTRATIONS: u64 = 1_000_000;
+const MAX_PRICING_WORK: u64 = 1_000_000_000_000;
+const MAX_PRICING_NODES: u64 = 1_000_000;
+/// Upper bound on tracked pricing senders.
+const MAX_PRICING_SENDERS: usize = 4096;
 
 /// Bounded FIFO dedup set for claim digests.
 ///
@@ -222,6 +236,11 @@ pub struct DomainService {
     /// receiver's live peer table, so a fresh node whose only peer is
     /// malicious cannot be lied to during bootstrap.
     trust_anchors: Vec<PublicKey>,
+    /// Last accepted pricing epoch per remote sender (one observation per
+    /// sender per epoch, and it must strictly advance).
+    pricing_observations: Mutex<HashMap<PublicKey, u64>>,
+    /// Rate and size guard for direct UDP replies.
+    reply_guard: ReplyGuard,
 }
 
 impl DomainService {
@@ -276,6 +295,8 @@ impl DomainService {
             next_query_id: AtomicU64::new(1),
             funding_certificates: Mutex::new(HashMap::new()),
             trust_anchors,
+            pricing_observations: Mutex::new(HashMap::new()),
+            reply_guard: ReplyGuard::new(),
         };
         service.load();
         service
@@ -832,6 +853,45 @@ impl DomainService {
         self.persist();
     }
 
+    /// Validate one remote pricing observation before folding it into the
+    /// rolling price: known peer only, bounded future skew, plausible metric
+    /// values, and at most one (strictly advancing) epoch per sender.
+    fn apply_remote_pricing(&self, sender: PublicKey, stats: PricingEpochStats) {
+        if sender == self.keypair.public || stats.epoch == 0 {
+            return;
+        }
+        let current_epoch = unix_time() / 3600;
+        if stats.epoch > current_epoch.saturating_add(MAX_PRICING_FUTURE_EPOCHS) {
+            return;
+        }
+        if stats.registrations > MAX_PRICING_REGISTRATIONS
+            || stats.network_work > MAX_PRICING_WORK
+            || stats.node_count > MAX_PRICING_NODES
+        {
+            return;
+        }
+        if !self
+            .engine
+            .peer_table()
+            .lock()
+            .unwrap()
+            .contains_key(&sender)
+        {
+            return;
+        }
+        let mut seen = self.pricing_observations.lock().unwrap();
+        if let Some(&last) = seen.get(&sender) {
+            if stats.epoch <= last {
+                return;
+            }
+        } else if seen.len() >= MAX_PRICING_SENDERS {
+            return;
+        }
+        seen.insert(sender, stats.epoch);
+        drop(seen);
+        self.apply_pricing_stats(stats);
+    }
+
     /// Resolve a `.pwb` name from the swarm: locally first, otherwise a
     /// broadcast [`NetworkMessage::DomainQuery`] whose first valid answer wins.
     /// Positive results are cached locally and persisted.
@@ -1128,7 +1188,25 @@ impl DomainService {
             ),
 
             NetworkMessage::RegistrySyncRequest { .. } => {
-                let records = self.records_wire();
+                if !self.reply_guard.allow(from, Instant::now()) {
+                    return;
+                }
+                let mut records = self.records_wire();
+                if !ReplyGuard::proven(&self.engine, from) {
+                    records.truncate(UNPROVEN_SYNC_RECORDS);
+                    while !records.is_empty() {
+                        let response = NetworkMessage::RegistrySyncResponse {
+                            records: records.clone(),
+                        };
+                        let small = serde_json::to_vec(&response)
+                            .map(|bytes| bytes.len() <= SMALL_REPLY_LIMIT)
+                            .unwrap_or(true);
+                        if small {
+                            break;
+                        }
+                        records.pop();
+                    }
+                }
                 let _ = self
                     .engine
                     .send_to_addr(from, NetworkMessage::RegistrySyncResponse { records });
@@ -1139,17 +1217,20 @@ impl DomainService {
             }
 
             NetworkMessage::PricingEpoch {
+                sender,
                 epoch,
                 registrations,
                 network_work,
                 node_count,
-                ..
-            } => self.apply_pricing_stats(PricingEpochStats {
-                epoch,
-                registrations,
-                network_work,
-                node_count,
-            }),
+            } => self.apply_remote_pricing(
+                sender,
+                PricingEpochStats {
+                    epoch,
+                    registrations,
+                    network_work,
+                    node_count,
+                },
+            ),
 
             NetworkMessage::DomainQuery {
                 domain,
@@ -1558,12 +1639,26 @@ impl DomainService {
         let mut verified_certificates = Vec::new();
         {
             let mut registry = self.registry.lock().unwrap();
-            for entry in records {
+            let now = unix_time();
+            for entry in records.into_iter().take(MAX_SYNC_RECORDS) {
                 let wire = entry.record;
                 // Registry sync is unauthenticated peer input; only accept
                 // records the owner actually signed (funding citations
                 // included — a stripped or swapped citation fails here).
                 if !wire.verify() {
+                    continue;
+                }
+                // Run the same field rules as a normal gossip claim: domain
+                // syntax, namespace reservation, price (unless owner re-point),
+                // and the future-epoch bound.
+                if !registry.validate_claim_fields(
+                    &wire.domain,
+                    &wire.owner,
+                    wire.credits_spent,
+                    wire.registered_at_epoch,
+                    now,
+                    MAX_CLAIM_EPOCH_SKEW,
+                ) {
                     continue;
                 }
                 if let (Some(head), Some(balance)) = (wire.funding_head, wire.funding_balance) {

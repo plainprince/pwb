@@ -94,10 +94,19 @@ const FRAGMENT_PAYLOAD: usize = MAX_DATAGRAM_SIZE - PREFIX_LEN - TAG_LEN;
 const MAX_FRAGMENTS: usize = MAX_MESSAGE_SIZE.div_ceil(FRAGMENT_PAYLOAD);
 /// How long incomplete reassembly state is kept without a new fragment.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(30);
-/// Maximum bytes buffered across all in-progress reassemblies.
+/// Maximum bytes buffered across all in-progress reassemblies, including the
+/// slot array and per-assembly bookkeeping overhead.
 const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of partial assemblies kept at the same time.
+const MAX_PARTIAL_ASSEMBLIES: usize = 512;
+/// Byte cost of one empty slot in a partial assembly's chunk array.
+const PARTIAL_SLOT_BYTES: usize = std::mem::size_of::<Option<Vec<u8>>>();
+/// Fixed bookkeeping cost of one partial assembly (struct plus map entry).
+const PARTIAL_OVERHEAD_BYTES: usize = std::mem::size_of::<Partial>() + 64;
 /// How far ahead of the local clock a sender's timestamp may be.
 const MAX_CLOCK_SKEW: u64 = 600;
+/// How far behind the local clock a sender's timestamp may be.
+const MAX_ENVELOPE_AGE: u64 = 300;
 
 const FLAG_FRAGMENTED: u8 = 0x01;
 
@@ -118,6 +127,8 @@ pub(crate) enum EnvelopeError {
     TooLarge,
     /// Timestamp too far in the future (clock skew or forged envelope).
     ClockSkew,
+    /// Timestamp too far in the past (stale or replayed envelope).
+    TooOld,
     /// Signature does not verify under the claimed sender key.
     BadSignature,
     /// AEAD decryption failed (wrong recipient or tampered ciphertext).
@@ -391,11 +402,29 @@ pub(crate) fn decode_for(
     if plaintext_len > total_len {
         return Err(EnvelopeError::BadFraming);
     }
-    if !fragmented && total_len != plaintext_len {
+    if fragmented {
+        // The fragment count and each fragment's exact plaintext length are
+        // fully determined by total_len; inconsistent framing is impossible
+        // for an honest sender and must never reserve a huge slot table.
+        if total_len == 0 || count as usize != total_len.div_ceil(FRAGMENT_PAYLOAD) {
+            return Err(EnvelopeError::BadFraming);
+        }
+        let expected = if (index as usize) + 1 < count as usize {
+            FRAGMENT_PAYLOAD
+        } else {
+            total_len - (count as usize - 1) * FRAGMENT_PAYLOAD
+        };
+        if plaintext_len != expected {
+            return Err(EnvelopeError::BadFraming);
+        }
+    } else if total_len != plaintext_len {
         return Err(EnvelopeError::BadFraming);
     }
     if timestamp > now_unix.saturating_add(MAX_CLOCK_SKEW) {
         return Err(EnvelopeError::ClockSkew);
+    }
+    if timestamp.saturating_add(MAX_ENVELOPE_AGE) < now_unix {
+        return Err(EnvelopeError::TooOld);
     }
 
     let mut signature_bytes = [0u8; SIG_LEN];
@@ -446,6 +475,7 @@ struct Partial {
     total_len: usize,
     chunks: Vec<Option<Vec<u8>>>,
     received: u16,
+    /// Payload bytes plus this assembly's reserved slot/bookkeeping overhead.
     buffered: usize,
     /// When the most recent new fragment arrived; expiry counts idle time.
     updated: Instant,
@@ -480,6 +510,9 @@ impl Reassembler {
         };
 
         let key = (envelope.sender, envelope.seq);
+        if index >= count {
+            return None;
+        }
 
         // A fragment whose framing disagrees with the first one we saw for
         // this (sender, seq) is bogus; drop the whole assembly rather than
@@ -491,6 +524,50 @@ impl Reassembler {
             }
         }
 
+        let is_new = !self.partials.contains_key(&key);
+        let reserve = if is_new {
+            // Reject empty fragments and shapes that cannot belong to an
+            // honest message before allocating any slot table.
+            if envelope.payload.is_empty()
+                || envelope.total_len == 0
+                || envelope.total_len > MAX_MESSAGE_SIZE
+                || count as usize != envelope.total_len.div_ceil(FRAGMENT_PAYLOAD)
+            {
+                return None;
+            }
+            let expected = if (index as usize) + 1 < count as usize {
+                FRAGMENT_PAYLOAD
+            } else {
+                envelope.total_len - (count as usize - 1) * FRAGMENT_PAYLOAD
+            };
+            if envelope.payload.len() != expected {
+                return None;
+            }
+            let reserve = count as usize * PARTIAL_SLOT_BYTES + PARTIAL_OVERHEAD_BYTES;
+            // Cap the number of partial assemblies, evicting the oldest.
+            while self.partials.len() >= MAX_PARTIAL_ASSEMBLIES {
+                let oldest = self
+                    .partials
+                    .iter()
+                    .min_by_key(|(_, p)| p.updated)
+                    .map(|(key, _)| *key)?;
+                self.remove(&oldest);
+            }
+            // Make room for the slot table plus the first fragment before
+            // allocating either of them.
+            while self.buffered + reserve + envelope.payload.len() > MAX_BUFFERED_BYTES {
+                let oldest = self
+                    .partials
+                    .iter()
+                    .min_by_key(|(_, p)| p.updated)
+                    .map(|(key, _)| *key)?;
+                self.remove(&oldest);
+            }
+            reserve
+        } else {
+            0
+        };
+
         let mut added = 0usize;
         let mut duplicate = false;
         {
@@ -499,7 +576,7 @@ impl Reassembler {
                 total_len: envelope.total_len,
                 chunks: vec![None; count as usize],
                 received: 0,
-                buffered: 0,
+                buffered: reserve,
                 updated: now,
                 from,
             });
@@ -512,7 +589,7 @@ impl Reassembler {
                 partial.received += 1;
                 partial.buffered += len;
                 partial.updated = now;
-                added = len;
+                added = len + reserve;
             }
         }
         if duplicate {
@@ -579,49 +656,63 @@ impl Reassembler {
 /// Upper bound on tracked senders, so an attacker cycling identities cannot
 /// grow the replay table without bound.
 const MAX_TRACKED_SENDERS: usize = 8192;
+/// A window idle longer than this is older than any envelope accepted by
+/// [`decode_for`], so it is safe to discard when the table is full.
+const REPLAY_IDLE_TTL: Duration = Duration::from_secs(MAX_ENVELOPE_AGE + 60);
+
+struct ReplayWindow {
+    highest: u64,
+    seen: u64,
+    last_used: Instant,
+}
 
 /// Sliding-window replay protection, keyed by authenticated sender.
 #[derive(Default)]
 pub(crate) struct ReplayGuard {
-    windows: HashMap<PublicKey, (u64, u64)>,
+    windows: HashMap<PublicKey, ReplayWindow>,
 }
 
 impl ReplayGuard {
     /// Accept `seq` once per sender. Out-of-order delivery within the last 64
     /// sequence numbers is allowed; anything older or repeated is rejected.
-    pub(crate) fn accept(&mut self, sender: &PublicKey, seq: u64) -> bool {
+    /// When the table is full only windows idle past any envelope lifetime are
+    /// evicted; live windows are never displaced.
+    pub(crate) fn accept(&mut self, sender: &PublicKey, seq: u64, now: Instant) -> bool {
         if seq == 0 {
             return false;
         }
         if !self.windows.contains_key(sender) && self.windows.len() >= MAX_TRACKED_SENDERS {
-            // Evict an arbitrary sender's window rather than refusing all new
-            // senders once the table is full.
-            if let Some(evicted) = self.windows.keys().next().copied() {
-                self.windows.remove(&evicted);
+            self.windows.retain(|_, window| {
+                now.saturating_duration_since(window.last_used) < REPLAY_IDLE_TTL
+            });
+            if self.windows.len() >= MAX_TRACKED_SENDERS {
+                return false;
             }
         }
-        let entry = self
-            .windows
-            .entry(*sender)
-            .or_insert((seq.saturating_sub(1), 0));
-        let (highest, seen) = *entry;
+        let entry = self.windows.entry(*sender).or_insert(ReplayWindow {
+            highest: seq.saturating_sub(1),
+            seen: 0,
+            last_used: now,
+        });
+        entry.last_used = now;
 
-        if seq > highest {
-            let shift = seq - highest;
-            let seen = if shift >= 64 { 0 } else { seen << shift };
-            *entry = (seq, seen | 1);
+        if seq > entry.highest {
+            let shift = seq - entry.highest;
+            entry.seen = if shift >= 64 { 0 } else { entry.seen << shift };
+            entry.highest = seq;
+            entry.seen |= 1;
             return true;
         }
 
-        let delta = highest - seq;
+        let delta = entry.highest - seq;
         if delta >= 64 {
             return false;
         }
         let bit = 1u64 << delta;
-        if seen & bit != 0 {
+        if entry.seen & bit != 0 {
             return false;
         }
-        *entry = (highest, seen | bit);
+        entry.seen |= bit;
         true
     }
 
@@ -825,21 +916,102 @@ mod tests {
     fn replay_guard_accepts_out_of_order_but_not_repeats() {
         let mut guard = ReplayGuard::default();
         let sender = Keypair::generate().public;
+        let now = Instant::now();
 
-        assert!(guard.accept(&sender, 2));
-        assert!(guard.accept(&sender, 1));
-        assert!(!guard.accept(&sender, 2));
-        assert!(!guard.accept(&sender, 1));
+        assert!(guard.accept(&sender, 2, now));
+        assert!(guard.accept(&sender, 1, now));
+        assert!(!guard.accept(&sender, 2, now));
+        assert!(!guard.accept(&sender, 1, now));
 
         // A much newer sequence number advances the window and re-allows the
         // recent out-of-order range while the old entries fall out.
-        assert!(guard.accept(&sender, 100));
-        assert!(!guard.accept(&sender, 1));
-        assert!(guard.accept(&sender, 99));
+        assert!(guard.accept(&sender, 100, now));
+        assert!(!guard.accept(&sender, 1, now));
+        assert!(guard.accept(&sender, 99, now));
 
         // The window is per-sender.
         let other = Keypair::generate().public;
-        assert!(guard.accept(&other, 1));
+        assert!(guard.accept(&other, 1, now));
         assert_eq!(guard.tracked(), 2);
+    }
+
+    #[test]
+    fn replay_guard_rejects_stale_envelopes_and_never_evicts_live_windows() {
+        let sender = Keypair::generate();
+        let (_recipient_kp, recipient_dh) = recipient();
+        let datagrams =
+            encode_for(&sender, &recipient_dh.public, 1, 1_700_000_000, b"payload").unwrap();
+        assert_eq!(
+            decode_for(
+                &datagrams[0],
+                &recipient_dh,
+                1_700_000_000 + MAX_ENVELOPE_AGE + 1
+            )
+            .unwrap_err(),
+            EnvelopeError::TooOld
+        );
+
+        let mut guard = ReplayGuard::default();
+        let now = Instant::now();
+        let live: Vec<PublicKey> = (0..MAX_TRACKED_SENDERS)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                PublicKey(key)
+            })
+            .collect();
+        for key in &live {
+            assert!(guard.accept(key, 1, now));
+        }
+        // A new sender cannot displace a live window.
+        let newcomer = Keypair::generate().public;
+        assert!(!guard.accept(&newcomer, 1, now));
+        assert_eq!(guard.tracked(), MAX_TRACKED_SENDERS);
+        // Windows idle past any accepted envelope lifetime can be reclaimed.
+        let later = now + REPLAY_IDLE_TTL + Duration::from_secs(1);
+        assert!(guard.accept(&newcomer, 1, later));
+    }
+
+    #[test]
+    fn reassembler_rejects_empty_fragments_and_bounds_overhead() {
+        let sender = Keypair::generate().public;
+        let now = Instant::now();
+        let mut reassembler = Reassembler::default();
+        // Empty fragment payload is rejected before a slot table is allocated.
+        let empty = Envelope {
+            sender,
+            seq: 1,
+            fragment: Some((0, 2)),
+            total_len: FRAGMENT_PAYLOAD + 1,
+            payload: Vec::new(),
+        };
+        assert!(reassembler.insert(&empty, addr(), now).is_none());
+        assert_eq!(reassembler.buffered, 0);
+
+        // A fragment that claims 4170 slots but sends 1 byte cannot reserve the
+        // ~100 KiB slot table: its total_len does not match the count.
+        let impossible = Envelope {
+            sender,
+            seq: 2,
+            fragment: Some((0, MAX_FRAGMENTS as u16)),
+            total_len: 1,
+            payload: vec![0u8; 1],
+        };
+        assert!(reassembler.insert(&impossible, addr(), now).is_none());
+        assert_eq!(reassembler.buffered, 0);
+
+        // Many partial assemblies stay within the byte budget and the count cap.
+        for seq in 0..(MAX_PARTIAL_ASSEMBLIES as u64 + 64) {
+            let partial = Envelope {
+                sender,
+                seq: 100 + seq,
+                fragment: Some((0, 2)),
+                total_len: FRAGMENT_PAYLOAD + 1,
+                payload: vec![0u8; FRAGMENT_PAYLOAD],
+            };
+            let _ = reassembler.insert(&partial, addr(), now);
+            assert!(reassembler.buffered <= MAX_BUFFERED_BYTES);
+            assert!(reassembler.partials.len() <= MAX_PARTIAL_ASSEMBLIES);
+        }
     }
 }

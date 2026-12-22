@@ -217,7 +217,12 @@ fn identify(context: &GatewayContext, frame: &[u8]) -> io::Result<(PublicKey, u6
     if key == context.keypair.public || context.peer_table.lock().unwrap().contains_key(&key) {
         return Err(refused("this identity is already a network peer"));
     }
-    if !context.replay.lock().unwrap().accept(&key, envelope.seq) {
+    if !context
+        .replay
+        .lock()
+        .unwrap()
+        .accept(&key, envelope.seq, Instant::now())
+    {
         return Err(refused("replayed Ping"));
     }
     Ok((key, nonce))

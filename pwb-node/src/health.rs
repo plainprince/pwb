@@ -17,7 +17,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,11 @@ use crate::search::SearchEngine;
 /// Maximum bytes read from one HTTP request (the parser only needs the request
 /// line; anything longer is rejected rather than buffered).
 const MAX_REQUEST_BYTES: usize = 8192;
+/// Maximum connections handled at the same time; beyond this new connections
+/// are closed immediately so a slow-reader flood cannot exhaust threads.
+const MAX_CONNECTIONS: usize = 32;
+/// Total time budget for one request, including reading and writing.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Shared live state the endpoint reports on. All fields are handles to the
 /// same objects the node runs with, so readings are live rather than copies.
@@ -128,16 +133,33 @@ impl HealthServer {
         let local_addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_for_thread = Arc::clone(&shutdown);
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_for_thread = Arc::clone(&active);
         thread::Builder::new()
             .name("pwb-health".to_string())
             .spawn(move || {
                 while !shutdown_for_thread.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = handle_connection(stream, &state);
+                            if active_for_thread.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                                active_for_thread.fetch_sub(1, Ordering::SeqCst);
+                                drop(stream);
+                                continue;
+                            }
+                            let state = Arc::clone(&state);
+                            let active = Arc::clone(&active_for_thread);
+                            let spawned = thread::Builder::new()
+                                .name("pwb-health-conn".to_string())
+                                .spawn(move || {
+                                    let _ = handle_connection(stream, &state);
+                                    active.fetch_sub(1, Ordering::SeqCst);
+                                });
+                            if spawned.is_err() {
+                                active_for_thread.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
@@ -171,8 +193,7 @@ fn handle_connection(mut stream: TcpStream, state: &HealthState) -> std::io::Res
     // first read would then fail whenever the request had not arrived yet, and
     // closing with it unread resets the connection.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     // Read through the end of the headers instead of assuming the request
     // line arrives in one segment. Leaving unread bytes in the socket makes
     // the eventual close a RST on some platforms, which truncates the response
@@ -180,6 +201,11 @@ fn handle_connection(mut stream: TcpStream, state: &HealthState) -> std::io::Res
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(remaining))?;
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             break;
@@ -190,6 +216,11 @@ fn handle_connection(mut stream: TcpStream, state: &HealthState) -> std::io::Res
             break;
         }
     }
+    let write_remaining = deadline.saturating_duration_since(Instant::now());
+    if write_remaining.is_zero() {
+        return Ok(());
+    }
+    stream.set_write_timeout(Some(write_remaining))?;
     let request = String::from_utf8_lossy(&buf);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");

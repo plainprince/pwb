@@ -303,7 +303,21 @@ pub(super) struct InboundState {
     pub seq: Arc<AtomicU64>,
     pub pending: super::reliability::SharedPending,
     pub reliability: super::reliability::SharedReliability,
+    /// Advertised peers awaiting a signed Pong before they may enter the peer
+    /// table or be used for onion paths.
+    pub gossip_pending: GossipPending,
+    /// In-flight DHT liveness pings: nonce -> (contact, sent at).
+    pub dht_pings: Mutex<HashMap<u64, (PublicKey, Instant)>>,
 }
+
+/// Nonce -> (advertised peer key, advertised address, sent at).
+pub(super) type GossipPending = Arc<Mutex<HashMap<u64, (PublicKey, SocketAddr, Instant)>>>;
+/// Maximum advertised peers challenged at once.
+const MAX_GOSSIP_PENDING: usize = 512;
+/// Maximum concurrent DHT liveness pings.
+const MAX_DHT_PINGS: usize = 512;
+/// How long an advertised peer or DHT ping may stay unanswered.
+const GOSSIP_PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything the inbound handler needs to answer protocol messages.
 pub(super) struct HandlerState {
@@ -320,6 +334,7 @@ pub(super) struct HandlerState {
     pub advertised_addr: SocketAddr,
     pub(super) punch_trust: Arc<Mutex<PunchTrust>>,
     pub(super) hub: Arc<StreamHub>,
+    pub(super) gossip_pending: GossipPending,
 }
 
 /// Borrowed view of [`HandlerState`] for one message.
@@ -333,6 +348,7 @@ struct ProcessContext<'a> {
     advertised_addr: SocketAddr,
     pub(super) punch_trust: &'a Arc<Mutex<PunchTrust>>,
     hub: &'a StreamHub,
+    gossip_pending: &'a GossipPending,
 }
 
 /// Internal message handler loop.
@@ -352,6 +368,7 @@ pub(super) async fn message_handler_loop(
         advertised_addr,
         punch_trust,
         hub,
+        gossip_pending,
     } = state;
     let context = ProcessContext {
         peer_table: &peer_table,
@@ -363,6 +380,7 @@ pub(super) async fn message_handler_loop(
         advertised_addr,
         punch_trust: &punch_trust,
         hub: &hub,
+        gossip_pending: &gossip_pending,
     };
     while *running.lock().unwrap() {
         tokio::select! {
@@ -720,6 +738,8 @@ fn warn_clock_skew() {
 /// The limiters owned by the receiver loop.
 struct Limiters {
     peers: PeerRateLimiter,
+    /// Per-sender fragment datagram budget, checked before reassembly.
+    fragments: TokenBuckets<PublicKey>,
     cells: OnionRateLimiter,
     /// Hole-punch probes are unauthenticated until decoded, so they get a
     /// separate per-source budget; the reply is always a same-size probe to
@@ -755,10 +775,14 @@ pub(super) async fn receiver_loop(
     let mut buf = [0u8; 65535];
     let mut limits = Limiters {
         peers: PeerRateLimiter::default(),
+        // A maximum-size 4 MiB message is ~4170 fragments; allow one full
+        // message in a burst while still bounding sustained fragment floods.
+        fragments: TokenBuckets::new(1024.0, 5000.0, RATE_TRACKED_KEYS),
         cells: OnionRateLimiter::default(),
         probes: TokenBuckets::new(32.0, 128.0, RATE_TRACKED_KEYS),
     };
     while *running.lock().unwrap() {
+        expire_pending(&state);
         tokio::select! {
             result = recv_udp(socket.as_deref(), &mut buf) => {
                 // A transient socket error: keep listening.
@@ -875,15 +899,24 @@ fn handle_datagram(
         return;
     }
 
+    // Charge the per-peer limiter before any reassembly work or allocation.
+    let now = Instant::now();
+    let fragmented = envelope.fragment.is_some();
+    let within_quota = if fragmented {
+        limits.fragments.accept(&envelope.sender, now)
+    } else {
+        limits.peers.accept(&envelope.sender, now)
+    };
+    if !within_quota {
+        state.metrics.record_message_rate_limited();
+        return;
+    }
+
     let reassembly = match session {
         Some(_) => &state.stream_reassembly,
         None => &*state.reassembly,
     };
-    let Some(message) = reassembly
-        .lock()
-        .unwrap()
-        .insert(&envelope, from, Instant::now())
-    else {
+    let Some(message) = reassembly.lock().unwrap().insert(&envelope, from, now) else {
         return; // fragment buffered / duplicate
     };
 
@@ -891,7 +924,7 @@ fn handle_datagram(
         .replay
         .lock()
         .unwrap()
-        .accept(&message.sender, message.seq)
+        .accept(&message.sender, message.seq, now)
     {
         state.metrics.record_replay();
         return; // replayed message
@@ -1001,9 +1034,9 @@ fn handle_datagram(
         send_ack(state, &message.sender, message.from, message.seq);
     }
 
-    // Per-peer quota: a peer that floods valid messages is dropped
-    // here, before peer bookkeeping or application delivery.
-    if !limits.peers.accept(&message.sender, Instant::now()) {
+    // Per-peer message quota for a completed fragmented message (unfragmented
+    // datagrams were already charged before reassembly above).
+    if fragmented && !limits.peers.accept(&message.sender, Instant::now()) {
         state.metrics.record_message_rate_limited();
         return;
     }
@@ -1038,12 +1071,11 @@ fn handle_datagram(
                 ) else {
                     continue;
                 };
-                if !state
-                    .replay
-                    .lock()
-                    .unwrap()
-                    .accept(&inner_message.sender, inner_message.seq)
-                {
+                if !state.replay.lock().unwrap().accept(
+                    &inner_message.sender,
+                    inner_message.seq,
+                    Instant::now(),
+                ) {
                     continue;
                 }
                 let Ok(mut inner) = serde_json::from_slice::<NetworkMessage>(&inner_message.bytes)
@@ -1132,14 +1164,35 @@ fn handle_datagram(
             return;
         }
         NetworkMessage::Pong { nonce } => {
-            let held = state.return_proofs.lock().unwrap().pong(
-                message.sender,
-                message.from,
-                nonce,
-                Instant::now(),
-            );
+            let now = Instant::now();
+            let held =
+                state
+                    .return_proofs
+                    .lock()
+                    .unwrap()
+                    .pong(message.sender, message.from, nonce, now);
             for (return_key, ttl_secs) in held {
                 register_return_key(state, &message.sender, message.from, return_key, ttl_secs);
+            }
+            // A Pong answering our challenge promotes an advertised peer into
+            // the verified peer table (never gossip alone).
+            let promoted = state.gossip_pending.lock().unwrap().remove(&nonce);
+            if let Some((pubkey, addr, _)) = promoted {
+                if pubkey == message.sender && addr == message.from {
+                    register_peer(state, &message.sender, message.from, len as u64);
+                }
+            }
+            // A Pong answering a DHT liveness ping refreshes the routing entry.
+            let dht_pong = state.dht_pings.lock().unwrap().remove(&nonce);
+            if let Some((pubkey, sent_at)) = dht_pong {
+                if pubkey == message.sender {
+                    let mut routing = state.routing.lock().unwrap();
+                    routing.mark_alive(
+                        &NodeId::from_public_key(&pubkey),
+                        Some(now.saturating_duration_since(sent_at)),
+                        now,
+                    );
+                }
             }
         }
         _ => {}
@@ -1216,14 +1269,70 @@ fn register_peer_at(state: &InboundState, sender: &PublicKey, from: SocketAddr, 
         );
     }
 
-    // Feed the Kademlia table as well. A full bucket surfaces its LRU head for
-    // a ping; the existing peer-liveness loop already pings everyone, so the
-    // head is refreshed or evicted by normal traffic.
-    if let Ok(mut routing) = state.routing.lock() {
-        let contact = Contact::new(*sender, from);
-        if let UpdateOutcome::PingLeastRecent { least_recent } = routing.update(contact, now) {
-            let _ = routing.mark_alive(&least_recent.node_id, None, now);
+    // Feed the Kademlia table as well. A full bucket surfaces its LRU head;
+    // send it a real signed Ping and only refresh it on the matching Pong (or
+    // count a failure after the timeout). Never mark it alive without a reply.
+    let ping_target = {
+        let Ok(mut routing) = state.routing.lock() else {
+            return;
+        };
+        match routing.update(Contact::new(*sender, from), now) {
+            UpdateOutcome::PingLeastRecent { least_recent } => Some(least_recent),
+            _ => None,
         }
+    };
+    if let Some(least_recent) = ping_target {
+        let nonce = state.seq.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pings = state.dht_pings.lock().unwrap();
+            if pings.len() >= MAX_DHT_PINGS && !pings.contains_key(&nonce) {
+                if let Some(oldest) = pings
+                    .iter()
+                    .min_by_key(|(_, (_, sent_at))| *sent_at)
+                    .map(|(nonce, _)| *nonce)
+                {
+                    pings.remove(&oldest);
+                }
+            }
+            pings.insert(nonce, (least_recent.public_key, now));
+        }
+        send_to_address(
+            state,
+            &least_recent.public_key,
+            least_recent.address,
+            &NetworkMessage::Ping { nonce },
+        );
+    }
+}
+
+/// Expire unanswered advertised-peer challenges and DHT liveness pings.
+fn expire_pending(state: &InboundState) {
+    let now = Instant::now();
+    state
+        .gossip_pending
+        .lock()
+        .unwrap()
+        .retain(|_, (_, _, sent_at)| now.saturating_duration_since(*sent_at) < GOSSIP_PING_TIMEOUT);
+    let expired: Vec<PublicKey> = {
+        let mut pings = state.dht_pings.lock().unwrap();
+        let expired: Vec<(u64, PublicKey)> = pings
+            .iter()
+            .filter(|(_, (_, sent_at))| {
+                now.saturating_duration_since(*sent_at) >= GOSSIP_PING_TIMEOUT
+            })
+            .map(|(nonce, (key, _))| (*nonce, *key))
+            .collect();
+        for (nonce, _) in &expired {
+            pings.remove(nonce);
+        }
+        expired.into_iter().map(|(_, key)| key).collect()
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let mut routing = state.routing.lock().unwrap();
+    for key in expired {
+        routing.mark_failed(&NodeId::from_public_key(&key));
     }
 }
 
@@ -1782,6 +1891,7 @@ async fn process_message(
         advertised_addr,
         punch_trust,
         hub,
+        gossip_pending,
     } = context;
     match message {
         // Peer discovery: the sender is already registered by the receiver.
@@ -1805,17 +1915,33 @@ async fn process_message(
             NetworkMessage::Pong { nonce },
         ),
 
-        // PeerExchange advertises dialable addresses. Merge only entries with
-        // usable addresses and never overwrite existing knowledge with them;
-        // the advertised peer still has to authenticate before it is trusted.
+        // PeerExchange advertises dialable addresses. Gossip never enters the
+        // verified peer table or path selection: each candidate gets a signed
+        // Ping challenge and is promoted only when its signed Pong arrives.
         NetworkMessage::PeerExchange { peers, .. } => {
-            merge_peers(peers, sender_addr.ip(), peer_table, config, routing);
+            merge_peers(
+                peers,
+                sender_addr.ip(),
+                peer_table,
+                config,
+                outgoing_tx,
+                seq,
+                gossip_pending,
+            );
         }
 
-        // Nodes is the reply to FindNode: merge the discovered contacts, then
-        // the caller (or the next lookup round) sees them in the DHT table.
+        // Nodes is the reply to FindNode: challenge each discovered contact the
+        // same way, so a lookup cannot inject unverified relay addresses.
         NetworkMessage::Nodes { peers, .. } => {
-            merge_peers(peers, sender_addr.ip(), peer_table, config, routing);
+            merge_peers(
+                peers,
+                sender_addr.ip(),
+                peer_table,
+                config,
+                outgoing_tx,
+                seq,
+                gossip_pending,
+            );
         }
 
         // Kademlia FIND_NODE: return the closest contacts we know for target.
@@ -2121,58 +2247,72 @@ fn acceptable_gossip_addr(sender: IpAddr, addr: SocketAddr) -> bool {
     }
 }
 
-/// Merge an advertised peer list into both the flat peer table and the DHT.
-/// Invalid/self addresses are ignored; advertised entries still have to
-/// authenticate before they become trusted for encryption.
+/// Challenge advertised peers with a signed Ping instead of trusting gossip.
+/// Invalid/self addresses are ignored and nothing is added to the peer table
+/// or routing table here; a matching signed Pong promotes the candidate in the
+/// receiver loop. Existing verified peers are never evicted by gossip.
 fn merge_peers(
     peers: Vec<(SocketAddr, PublicKey)>,
     sender: IpAddr,
     peer_table: &Arc<Mutex<HashMap<PublicKey, PeerInfo>>>,
     config: &NodeConfig,
-    routing: &Arc<Mutex<RoutingTable>>,
+    outgoing_tx: &mpsc::Sender<OutgoingDatagram>,
+    seq: &Arc<AtomicU64>,
+    gossip_pending: &GossipPending,
 ) {
     let local_key = config.keypair.public;
     let now = Instant::now();
-    let mut pt = peer_table.lock().unwrap();
-    let mut rt = routing.lock().unwrap();
+    let pt = peer_table.lock().unwrap();
     // Cap the advertised batch itself: a malicious 10k-entry PeerExchange
-    // must not cost 10k inserts in one handler turn.
+    // must not cost 10k challenges in one handler turn.
     let cap = peers.len().min(64);
     for (addr, pubkey) in peers.into_iter().take(cap) {
         if pubkey == local_key || !acceptable_gossip_addr(sender, addr) {
             continue;
         }
         if pt.contains_key(&pubkey) {
-            continue; // never overwrite live dialable state with gossip
+            continue; // already verified; gossip never overwrites it
         }
-        // Respect max_peers: evict the stalest entry to make room instead
-        // of growing without bound on a large swarm.
-        if pt.len() >= config.max_peers {
-            let oldest = pt
-                .iter()
-                .min_by_key(|(_, info)| info.last_seen)
-                .map(|(key, _)| *key);
-            match oldest {
-                Some(key) => {
-                    pt.remove(&key);
-                }
-                None => continue,
+        let nonce = {
+            let mut pending = gossip_pending.lock().unwrap();
+            if pending.values().any(|(key, _, _)| *key == pubkey) {
+                continue;
             }
-        }
-        pt.insert(
-            pubkey,
-            PeerInfo {
-                public_key: pubkey,
-                last_seen: now,
-                address: addr,
-                reputation: 0,
-            },
-        );
-        let contact = Contact::new(pubkey, addr);
-        if let UpdateOutcome::PingLeastRecent { least_recent } = rt.update(contact, now) {
-            let _ = rt.mark_alive(&least_recent.node_id, None, now);
+            if pending.len() >= MAX_GOSSIP_PENDING {
+                let oldest = pending
+                    .iter()
+                    .min_by_key(|(_, (_, _, sent_at))| *sent_at)
+                    .map(|(nonce, _)| *nonce);
+                if let Some(oldest) = oldest {
+                    pending.remove(&oldest);
+                } else {
+                    continue;
+                }
+            }
+            let nonce = seq.fetch_add(1, Ordering::Relaxed);
+            pending.insert(nonce, (pubkey, addr, now));
+            nonce
+        };
+        let Some(recipient) = DhPublicKey::from_ed25519(&pubkey) else {
+            continue;
+        };
+        let Ok(bytes) = serde_json::to_vec(&NetworkMessage::Ping { nonce }) else {
+            continue;
+        };
+        let Ok(datagrams) = envelope::encode_for(
+            &config.keypair,
+            &recipient,
+            seq.fetch_add(1, Ordering::Relaxed),
+            unix_time(),
+            &bytes,
+        ) else {
+            continue;
+        };
+        for datagram in datagrams {
+            let _ = outgoing_tx.try_send((addr, datagram));
         }
     }
+    drop(pt);
 }
 
 #[cfg(test)]
@@ -2391,6 +2531,8 @@ mod tests {
             reliability: Arc::new(Mutex::new(
                 crate::net::reliability::ReliabilityTracker::default(),
             )),
+            gossip_pending: Arc::new(Mutex::new(HashMap::new())),
+            dht_pings: Mutex::new(HashMap::new()),
         };
 
         let path = [local_dh.public, unknown, exit];

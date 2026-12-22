@@ -21,7 +21,7 @@ pub use pricing::{
     PRICING_WINDOW,
 };
 pub use registry::{ClaimFunding, DomainRecord, DomainRegistry};
-pub use service::{ClaimError, DomainService};
+pub use service::{ClaimError, DomainService, MAX_SYNC_RECORDS};
 
 use pwb_core::net::DomainRecordWire;
 

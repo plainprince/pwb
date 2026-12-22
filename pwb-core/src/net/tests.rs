@@ -1015,11 +1015,12 @@ async fn test_join_dials_one_seed_and_leaves_the_others_alone() {
     }
 }
 
-/// `PeerExchange` gossip adds advertised peers to the peer table using their
-/// advertised addresses, so bootstrap/rendezvous nodes can teach newcomers
-/// about the rest of the swarm.
+/// `PeerExchange` gossip never puts an advertised peer into the verified peer
+/// table by itself: the node challenges the advertised address with a signed
+/// Ping, and only the matching signed Pong promotes the peer. Unreachable or
+/// spoofed gossip therefore cannot capture onion paths or evict real peers.
 #[tokio::test]
-async fn test_peer_exchange_adds_peers_with_advertised_addresses() {
+async fn test_peer_exchange_gossip_is_promoted_only_by_signed_pong() {
     let kp_a = Keypair::generate();
     let engine_a = NodeEngine::new(NodeConfig {
         listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -1045,31 +1046,49 @@ async fn test_peer_exchange_adds_peers_with_advertised_addresses() {
     engine_b.start().await.expect("B starts");
     engine_b.connect_to(addr_a, kp_a.public).expect("B knows A");
 
-    let peer1 = Keypair::generate();
-    let peer2 = Keypair::generate();
-    let addr1: SocketAddr = "10.0.0.1:5000".parse().unwrap();
-    let addr2: SocketAddr = "10.0.0.2:6000".parse().unwrap();
+    // A real third node that will answer the signed Ping challenge.
+    let kp_c = Keypair::generate();
+    let engine_c = NodeEngine::new(NodeConfig {
+        listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        keypair: kp_c.clone(),
+        bootstrap_peers: Vec::new(),
+        stun_server: None,
+        max_peers: 100,
+        heartbeat_interval: Duration::from_secs(30),
+    });
+    engine_c.start().await.expect("C starts");
+    let addr_c = engine_c.local_addr().unwrap().unwrap();
+
+    let shadow = Keypair::generate();
+    let shadow_addr: SocketAddr = "10.0.0.1:5000".parse().unwrap();
 
     engine_b
         .send_to(
             &kp_a.public,
             NetworkMessage::PeerExchange {
-                peers: vec![(addr1, peer1.public), (addr2, peer2.public)],
+                peers: vec![(shadow_addr, shadow.public), (addr_c, kp_c.public)],
                 sender_pubkey: kp_b.public,
             },
         )
         .expect("B sends exchange to A");
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let p1 = engine_a.get_peer(&peer1.public).expect("peer1 learned");
-    assert_eq!(p1.address, addr1, "peer1 uses advertised address");
-    let p2 = engine_a.get_peer(&peer2.public).expect("peer2 learned");
-    assert_eq!(p2.address, addr2, "peer2 uses advertised address");
+    // The reachable C is learned after its signed Pong.
+    let mut learned = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if engine_a.get_peer(&kp_c.public).is_some() {
+            learned = true;
+            break;
+        }
+    }
+    assert!(learned, "reachable advertised peer is promoted by its Pong");
+    // The unreachable advertised key never enters the verified peer table.
+    assert!(engine_a.get_peer(&shadow.public).is_none());
     assert!(engine_a.get_peer(&kp_a.public).is_none());
 
     engine_a.stop().await;
     engine_b.stop().await;
+    engine_c.stop().await;
 }
 
 /// The heartbeat is a real liveness probe, not just a timer: a peer that

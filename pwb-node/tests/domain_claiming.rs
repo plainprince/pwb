@@ -6,7 +6,7 @@ use pwb_core::crypto::{ContentId, Keypair};
 use pwb_core::discovery::unix_time;
 use pwb_core::net::{domain_claim_sign_message, NetworkMessage, NodeConfig, NodeEngine};
 use pwb_node::domain::{
-    ClaimError, DomainRecord, DomainRegistry, DomainService, INITIAL_CLAIM_PRICE,
+    ClaimError, DomainRecord, DomainRegistry, DomainService, INITIAL_CLAIM_PRICE, MAX_SYNC_RECORDS,
 };
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -692,4 +692,150 @@ async fn test_registry_load_rejects_forged_records_and_writes_atomically() {
 
     let _ = std::fs::remove_dir_all(&dir);
     engine.stop().await;
+}
+
+/// Future-dated pricing observations (and implausible metrics) from a peer are
+/// ignored, so one peer cannot freeze the rolling price at the ceiling.
+#[tokio::test]
+async fn test_future_or_implausible_pricing_epoch_is_rejected() {
+    let kp_a = Keypair::generate();
+    let kp_b = Keypair::generate();
+    let (engine_a, addr_a) = start_engine(kp_a.clone()).await;
+    let (engine_b, addr_b) = start_engine(kp_b.clone()).await;
+    let service_b = service(engine_b.clone(), registry(), &kp_b, 100);
+    tokio::spawn(Arc::clone(&service_b).run());
+    connect(&engine_a, addr_a, &kp_a, &engine_b, addr_b, &kp_b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let before = service_b.claim_cost();
+    let current_epoch = unix_time() / 3600;
+    engine_a
+        .send_to(
+            &kp_b.public,
+            NetworkMessage::PricingEpoch {
+                sender: kp_a.public,
+                epoch: current_epoch + 1000,
+                registrations: 1_000_000,
+                network_work: 1_000_000_000_000,
+                node_count: 1,
+            },
+        )
+        .expect("send future pricing epoch");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(service_b.claim_cost(), before, "future epoch ignored");
+
+    engine_a
+        .send_to(
+            &kp_b.public,
+            NetworkMessage::PricingEpoch {
+                sender: kp_a.public,
+                epoch: current_epoch,
+                registrations: u64::MAX,
+                network_work: u64::MAX,
+                node_count: u64::MAX,
+            },
+        )
+        .expect("send implausible pricing epoch");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        service_b.claim_cost(),
+        before,
+        "implausible metrics ignored"
+    );
+
+    engine_a.stop().await;
+    engine_b.stop().await;
+}
+
+/// Registry sync runs the same field validation as normal claims and caps the
+/// number of records accepted from one response.
+#[tokio::test]
+async fn test_registry_sync_validates_records_and_caps_the_batch() {
+    use pwb_core::net::{DomainRecordWire, SyncRecordWire};
+
+    let kp_a = Keypair::generate();
+    let kp_b = Keypair::generate();
+    let (engine_a, addr_a) = start_engine(kp_a.clone()).await;
+    let (engine_b, addr_b) = start_engine(kp_b.clone()).await;
+    let service_b = service(engine_b.clone(), registry(), &kp_b, 100);
+    tokio::spawn(Arc::clone(&service_b).run());
+    connect(&engine_a, addr_a, &kp_a, &engine_b, addr_b, &kp_b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let attacker = Keypair::generate();
+    let cid = ContentId([0x44; 32]);
+    let now = unix_time();
+    let make = |domain: &str, cost: u64, epoch: u64| {
+        let signature = attacker.sign(&domain_claim_sign_message(
+            domain,
+            cid,
+            attacker.public,
+            cost,
+            epoch,
+        ));
+        DomainRecordWire {
+            domain: domain.to_string(),
+            target_content_id: cid,
+            owner: attacker.public,
+            credits_spent: cost,
+            registered_at_epoch: epoch,
+            signature: Some(signature),
+            funding_head: None,
+            funding_balance: None,
+        }
+    };
+    let records: Vec<SyncRecordWire> = vec![
+        make("evil.plain", 50, now),
+        make("badtld.xyz", 50, now),
+        make("underpriced.pwb", 1, now),
+        make("future.pwb", 50, now + 5_000),
+        make("valid.pwb", 50, now),
+    ]
+    .into_iter()
+    .map(|record| SyncRecordWire {
+        record,
+        certificate: None,
+    })
+    .collect();
+    engine_a
+        .send_to(
+            &kp_b.public,
+            NetworkMessage::RegistrySyncResponse { records },
+        )
+        .expect("send sync response");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for bad in ["evil.plain", "badtld.xyz", "underpriced.pwb", "future.pwb"] {
+        assert!(
+            service_b.resolve_local(bad).is_none(),
+            "{bad} must be rejected by registry sync"
+        );
+    }
+    assert!(service_b.resolve_local("valid.pwb").is_some());
+
+    // A single response cannot insert more than the per-message cap.
+    let flood: Vec<SyncRecordWire> = (0..(MAX_SYNC_RECORDS + 50))
+        .map(|i| SyncRecordWire {
+            record: make(&format!("cap-{i}.pwb"), 50, now),
+            certificate: None,
+        })
+        .collect();
+    engine_a
+        .send_to(
+            &kp_b.public,
+            NetworkMessage::RegistrySyncResponse { records: flood },
+        )
+        .expect("send capped sync response");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let learned = service_b
+        .records()
+        .iter()
+        .filter(|record| record.domain.starts_with("cap-"))
+        .count();
+    assert!(
+        learned <= MAX_SYNC_RECORDS,
+        "sync batch capped at {MAX_SYNC_RECORDS}, learned {learned}"
+    );
+
+    engine_a.stop().await;
+    engine_b.stop().await;
 }

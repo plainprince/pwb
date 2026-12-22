@@ -14,6 +14,7 @@
 //! prices on the signed claim, not on this file.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use pwb_core::crypto::{ContentId, Keypair, PublicKey, Signature};
@@ -194,24 +195,36 @@ impl CreditLedger {
         }
     }
 
-    /// Debit the balance for `kind` (e.g. a domain claim). Refuses when the
-    /// chain does not cover `amount`.
+    /// Debit the balance for `kind` (e.g. a domain claim). The balance check
+    /// and append happen under one lock, and a persist failure is returned
+    /// after rolling the in-memory entry back.
     pub fn spend(&self, kind: &str, amount: u64, detail: &str) -> Result<u64, LedgerError> {
-        {
-            let state = self.state.lock().unwrap();
-            if state.balance < amount {
-                return Err(LedgerError::InsufficientCredits {
-                    balance: state.balance,
-                    needed: amount,
-                });
-            }
+        let mut state = self.state.lock().unwrap();
+        if state.balance < amount {
+            return Err(LedgerError::InsufficientCredits {
+                balance: state.balance,
+                needed: amount,
+            });
         }
-        self.append(kind, amount, true, detail);
-        Ok(self.balance())
+        self.append_locked(&mut state, kind, amount, true, detail)?;
+        Ok(state.balance)
     }
 
     fn append(&self, kind: &str, amount: u64, spent: bool, detail: &str) {
         let mut state = self.state.lock().unwrap();
+        let _ = self.append_locked(&mut state, kind, amount, spent, detail);
+    }
+
+    /// Append and persist while the caller holds `state`'s lock. On a persist
+    /// error the in-memory chain is rolled back so memory and disk agree.
+    fn append_locked(
+        &self,
+        state: &mut State,
+        kind: &str,
+        amount: u64,
+        spent: bool,
+        detail: &str,
+    ) -> Result<(), LedgerError> {
         let seq = state.entries.len() as u64;
         let prev = state
             .entries
@@ -221,6 +234,7 @@ impl CreditLedger {
         let signature = self.keypair.sign(&CreditEntry::sign_message(
             seq, &prev, kind, amount, spent, detail,
         ));
+        let previous_balance = state.balance;
         let next_balance = if spent {
             state.balance.saturating_sub(amount)
         } else {
@@ -236,7 +250,12 @@ impl CreditLedger {
             signature,
         });
         state.balance = next_balance;
-        let _ = self.persist(&state);
+        if let Err(error) = self.persist(state) {
+            state.entries.pop();
+            state.balance = previous_balance;
+            return Err(LedgerError::Persist(error.to_string()));
+        }
+        Ok(())
     }
 
     fn persist(&self, state: &State) -> std::io::Result<()> {
@@ -254,9 +273,17 @@ impl CreditLedger {
         let json = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
         // Write beside the target and rename so a crash never leaves a
         // half-written ledger that would truncate the chain on next load.
-        let tmp = path.with_extension("json.tmp");
+        // The temp name is unique per process and call so concurrent writers
+        // (or a leftover temp file) cannot collide.
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+        let unique = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), unique));
         std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Replay `path`, keeping only the longest valid prefix.
@@ -400,5 +427,48 @@ mod tests {
         let reopened = CreditLedger::new(keypair, Some(path.clone()), 100);
         assert_eq!(reopened.balance(), 50, "seed is not re-applied");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spend_returns_persist_errors_and_keeps_the_in_memory_balance() {
+        let keypair = Keypair::generate();
+        let dir = temp_dir("persist-error");
+        // Create a funded ledger, then replace its path with a directory so
+        // the temp-file rename fails while persisting a spend.
+        let path = dir.join("credits.json");
+        let ledger = CreditLedger::new(keypair, Some(path.clone()), 10);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let before = ledger.balance();
+        let error = ledger.spend("claim", 5, "alice.pwb");
+        assert!(matches!(error, Err(LedgerError::Persist(_))), "{error:?}");
+        assert_eq!(ledger.balance(), before, "failed persist rolls back memory");
+        assert_eq!(ledger.entries().len(), 1, "seed entry only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_spends_are_atomic() {
+        use std::sync::Arc;
+        let keypair = Keypair::generate();
+        let ledger = Arc::new(CreditLedger::new(keypair, None, 10));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let ledger = Arc::clone(&ledger);
+                std::thread::spawn(move || {
+                    ledger.spend("claim", 10, &format!("site-{i}.pwb")).is_ok()
+                })
+            })
+            .collect();
+        let successes = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(
+            successes, 1,
+            "one balance cannot fund two concurrent spends"
+        );
+        assert_eq!(ledger.balance(), 0);
     }
 }

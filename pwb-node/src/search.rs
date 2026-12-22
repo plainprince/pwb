@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::persist::atomic_write;
 
@@ -64,6 +66,14 @@ pub const MAX_TERMS_PER_BUNDLE: usize = 4096;
 /// source. Term frequency and the title boost are ranking inputs: a remote
 /// posting claiming `u32::MAX` occurrences would otherwise outrank everything.
 pub const MAX_TERM_FREQUENCY: u32 = 1024;
+
+/// Global index budgets. Remote writes and local bundles share these caps so
+/// the persisted shard cannot grow without bound.
+pub const MAX_INDEX_DOCUMENTS: usize = 100_000;
+pub const MAX_INDEX_TERMS: usize = 100_000;
+pub const MAX_INDEX_POSTINGS: usize = 500_000;
+/// Minimum interval between background snapshot rewrites.
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Truncate `title` to [`MAX_TITLE_LEN`] bytes on a character boundary.
 fn sanitize_title(title: &str) -> String {
@@ -172,13 +182,17 @@ struct Index {
     titles: HashMap<ContentId, String>,
     /// Document excerpts (`content_id` -> bounded body text).
     snippets: HashMap<ContentId, String>,
+    /// Total `(term, content_id)` postings across all term lists.
+    posting_count: usize,
 }
 
 pub struct SearchEngine {
     inner: Mutex<Index>,
-    /// When set, every mutation rewrites this file (atomically) so the index
+    /// When set, mutations are debounced and written atomically so the index
     /// survives restarts.
     path: Option<PathBuf>,
+    dirty: AtomicBool,
+    last_persist: Mutex<Instant>,
 }
 
 /// Serialized form of [`Index`]. Vectors (not maps) are used so the JSON stays
@@ -267,6 +281,8 @@ impl IndexSnapshot {
                 .insert(entry.content_id, sanitize_snippet(&entry.snippet));
         }
         for entry in self.terms {
+            let count = entry.postings.len();
+            index.posting_count += count;
             index.inverted_index.insert(
                 entry.term,
                 entry
@@ -286,11 +302,21 @@ impl Default for SearchEngine {
     }
 }
 
+impl Drop for SearchEngine {
+    fn drop(&mut self) {
+        if self.dirty.load(Ordering::Relaxed) {
+            let _ = self.flush();
+        }
+    }
+}
+
 impl SearchEngine {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Index::default()),
             path: None,
+            dirty: AtomicBool::new(false),
+            last_persist: Mutex::new(Instant::now() - PERSIST_DEBOUNCE),
         }
     }
 
@@ -309,6 +335,8 @@ impl SearchEngine {
         Self {
             inner: Mutex::new(index),
             path: Some(path),
+            dirty: AtomicBool::new(false),
+            last_persist: Mutex::new(Instant::now() - PERSIST_DEBOUNCE),
         }
     }
 
@@ -324,12 +352,25 @@ impl SearchEngine {
         };
         let bytes = serde_json::to_vec(&snapshot)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        atomic_write(path, &bytes)
+        let result = atomic_write(path, &bytes);
+        if result.is_ok() {
+            self.dirty.store(false, Ordering::Relaxed);
+        }
+        result
     }
 
-    /// Best-effort snapshot after a mutation. Callers that need to know
-    /// whether state reached disk call [`Self::flush`].
+    /// Best-effort debounced snapshot after a mutation. A shard write no
+    /// longer rewrites the whole index for every posting; at most one rewrite
+    /// happens per [`PERSIST_DEBOUNCE`] interval. Callers that need the state
+    /// on disk now call [`Self::flush`].
     fn persist(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+        let mut last = self.last_persist.lock().unwrap();
+        if last.elapsed() < PERSIST_DEBOUNCE {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
         let _ = self.flush();
     }
 
@@ -368,19 +409,37 @@ impl SearchEngine {
 
         {
             let mut index = self.inner.lock().unwrap();
-            index.titles.insert(content_id, title);
-            if !snippet.is_empty() {
+            if index.titles.contains_key(&content_id) || index.titles.len() < MAX_INDEX_DOCUMENTS {
+                index.titles.insert(content_id, title);
+            }
+            if !snippet.is_empty()
+                && (index.snippets.contains_key(&content_id)
+                    || index.snippets.len() < MAX_INDEX_DOCUMENTS)
+            {
                 index.snippets.insert(content_id, snippet);
             }
             for posting in &postings {
-                Self::upsert(
+                let has_term = index.inverted_index.contains_key(&posting.term);
+                if !has_term && index.inverted_index.len() >= MAX_INDEX_TERMS {
+                    continue;
+                }
+                let adds = !index
+                    .inverted_index
+                    .get(&posting.term)
+                    .is_some_and(|list| list.iter().any(|(cid, _)| *cid == content_id));
+                if adds && index.posting_count >= MAX_INDEX_POSTINGS {
+                    continue;
+                }
+                if Self::upsert(
                     index
                         .inverted_index
                         .entry(posting.term.clone())
                         .or_default(),
                     content_id,
                     posting.term_frequency,
-                );
+                ) {
+                    index.posting_count += 1;
+                }
             }
         }
         self.persist();
@@ -403,33 +462,63 @@ impl SearchEngine {
         let term_frequency = posting.term_frequency.min(MAX_TERM_FREQUENCY);
         {
             let mut index = self.inner.lock().unwrap();
-            index.titles.entry(posting.content_id).or_insert(title);
-            Self::upsert(
+            if !index.inverted_index.contains_key(&term)
+                && index.inverted_index.len() >= MAX_INDEX_TERMS
+            {
+                return;
+            }
+            let adds = !index
+                .inverted_index
+                .get(&term)
+                .is_some_and(|list| list.iter().any(|(cid, _)| *cid == posting.content_id));
+            if adds && index.posting_count >= MAX_INDEX_POSTINGS {
+                return;
+            }
+            if index.titles.contains_key(&posting.content_id)
+                || index.titles.len() < MAX_INDEX_DOCUMENTS
+            {
+                index.titles.entry(posting.content_id).or_insert(title);
+            }
+            if Self::upsert(
                 index.inverted_index.entry(term).or_default(),
                 posting.content_id,
                 term_frequency,
-            );
+            ) {
+                index.posting_count += 1;
+            }
         }
         self.persist();
     }
 
     /// Insert or replace a `(content_id, term_frequency)` posting in `list`.
-    fn upsert(list: &mut Vec<(ContentId, u32)>, content_id: ContentId, term_frequency: u32) {
+    /// Returns `true` when a new posting entry was added.
+    fn upsert(
+        list: &mut Vec<(ContentId, u32)>,
+        content_id: ContentId,
+        term_frequency: u32,
+    ) -> bool {
         if let Some(entry) = list.iter_mut().find(|(cid, _)| *cid == content_id) {
             entry.1 = term_frequency;
+            false
         } else {
             list.push((content_id, term_frequency));
+            true
         }
     }
 
     /// Record a document title without any terms (e.g. learning a title from a
     /// fetched bundle).
     pub fn record_title(&self, content_id: ContentId, title: impl Into<String>) {
-        self.inner
-            .lock()
-            .unwrap()
-            .titles
-            .insert(content_id, sanitize_title(&title.into()));
+        {
+            let mut index = self.inner.lock().unwrap();
+            if !index.titles.contains_key(&content_id) && index.titles.len() >= MAX_INDEX_DOCUMENTS
+            {
+                return;
+            }
+            index
+                .titles
+                .insert(content_id, sanitize_title(&title.into()));
+        }
         self.persist();
     }
 
@@ -466,6 +555,11 @@ impl SearchEngine {
                 match index.snippets.get(&content_id) {
                     Some(existing) if existing.chars().count() >= snippet.chars().count() => {}
                     _ => {
+                        if !index.snippets.contains_key(&content_id)
+                            && index.snippets.len() >= MAX_INDEX_DOCUMENTS
+                        {
+                            continue;
+                        }
                         index.snippets.insert(content_id, snippet);
                         changed = true;
                     }

@@ -215,6 +215,53 @@ fn test_local_storage_persists_through_storage_path() {
     assert_eq!(storage_op(&state4, "session", "bogus", "k", "v"), "");
     assert_eq!(storage_op(&state4, "local", "key", "not-a-number", ""), "");
 
+    // Oversized keys/values and over-quota writes are refused for both kinds.
+    use crate::webapi::state::{
+        MAX_STORAGE_KEY_BYTES, MAX_STORAGE_TOTAL_BYTES, MAX_STORAGE_VALUE_BYTES,
+    };
+    let state5 = WebApiState::new();
+    let big_key = "k".repeat(MAX_STORAGE_KEY_BYTES + 1);
+    storage_op(&state5, "local", "set", &big_key, "v");
+    assert_eq!(storage_op(&state5, "local", "length", "", ""), "0");
+    let big_value = "v".repeat(MAX_STORAGE_VALUE_BYTES + 1);
+    storage_op(&state5, "session", "set", "k", &big_value);
+    assert_eq!(storage_op(&state5, "session", "length", "", ""), "0");
+    // A value that fits alone is refused once it would exceed the origin quota.
+    let full = "v".repeat(MAX_STORAGE_VALUE_BYTES);
+    let mut accepted = 0;
+    for key in ["a", "b", "c", "d", "e"] {
+        storage_op(&state5, "local", "set", key, &full);
+        if !storage_op(&state5, "local", "get", key, "").is_empty() {
+            accepted += 1;
+        }
+    }
+    assert!(accepted >= 1, "some values fit");
+    assert!(
+        accepted * (MAX_STORAGE_VALUE_BYTES + 1) <= MAX_STORAGE_TOTAL_BYTES,
+        "total stays within the origin quota"
+    );
+    assert_eq!(
+        storage_op(&state5, "local", "get", "e", ""),
+        "",
+        "the write beyond quota is refused"
+    );
+
+    // Writes use a temp file + rename, not a direct overwrite.
+    let dir2 = std::env::temp_dir().join(format!("pwb-webapi-atomic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir2).unwrap();
+    let path2 = dir2.join("local_storage.json");
+    let state6 = WebApiState::new();
+    *state6.storage_path.borrow_mut() = Some(path2.clone());
+    storage_op(&state6, "local", "set", "theme", "light");
+    assert!(path2.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir2)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "temp file is renamed away");
+    let _ = std::fs::remove_dir_all(&dir2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

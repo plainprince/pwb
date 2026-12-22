@@ -634,6 +634,13 @@ impl NodeEngine {
         let metrics_for_retransmit = Arc::clone(&self.metrics);
         let running_for_retransmit = Arc::clone(&self.running);
 
+        // Gossip candidates awaiting a signed Pong, shared between the
+        // message handler (which sends the challenge) and the receiver loop
+        // (which promotes the candidate when the Pong arrives).
+        let gossip_pending: loops::GossipPending = Arc::new(Mutex::new(HashMap::new()));
+        let gossip_for_handler = Arc::clone(&gossip_pending);
+        let gossip_for_receiver = Arc::clone(&gossip_pending);
+
         // Spawn message handler loop (processes inbound messages and forwards
         // them to application subscribers).
         tokio::spawn(async move {
@@ -651,6 +658,7 @@ impl NodeEngine {
                     advertised_addr,
                     punch_trust,
                     hub: hub_for_handler,
+                    gossip_pending: gossip_for_handler,
                 },
             )
             .await;
@@ -738,6 +746,8 @@ impl NodeEngine {
                     seq: seq_for_receiver,
                     pending: pending_for_receiver,
                     reliability: reliability_for_receiver,
+                    gossip_pending: gossip_for_receiver,
+                    dht_pings: Mutex::new(HashMap::new()),
                 },
             )
             .await;
