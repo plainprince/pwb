@@ -80,3 +80,63 @@ impl Default for ReplyGuard {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn source(last_octet: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, last_octet], 9000))
+    }
+
+    #[test]
+    fn burst_is_allowed_then_quota_denies() {
+        let guard = ReplyGuard::new();
+        let now = Instant::now();
+        let from = source(1);
+        for i in 0..REPLY_BURST as usize {
+            assert!(guard.allow(from, now), "reply {i} inside burst");
+        }
+        assert!(!guard.allow(from, now));
+        // Another source has its own bucket.
+        assert!(guard.allow(source(2), now));
+    }
+
+    #[test]
+    fn tokens_refill_over_time_up_to_the_burst_cap() {
+        let guard = ReplyGuard::new();
+        let start = Instant::now();
+        let from = source(1);
+        for _ in 0..REPLY_BURST as usize {
+            assert!(guard.allow(from, start));
+        }
+        assert!(!guard.allow(from, start));
+        // One second at REPLY_RATE refills enough for several replies.
+        let later = start + Duration::from_secs(1);
+        for _ in 0..REPLY_RATE as usize {
+            assert!(guard.allow(from, later));
+        }
+        assert!(!guard.allow(from, later));
+        // A long idle period refills only up to REPLY_BURST.
+        let much_later = later + Duration::from_secs(3600);
+        for _ in 0..REPLY_BURST as usize {
+            assert!(guard.allow(from, much_later));
+        }
+        assert!(!guard.allow(from, much_later));
+    }
+
+    #[test]
+    fn tracked_source_table_stays_bounded() {
+        let guard = ReplyGuard::new();
+        let now = Instant::now();
+        for i in 0..MAX_TRACKED_SOURCES {
+            let octets = (i as u32).to_be_bytes();
+            let from = SocketAddr::from(([10, octets[1], octets[2], octets[3]], 9000));
+            assert!(guard.allow(from, now));
+        }
+        // A new source evicts an old one instead of growing the table.
+        assert!(guard.allow(SocketAddr::from(([10, 255, 255, 255], 9000)), now));
+        assert!(guard.buckets.lock().unwrap().len() <= MAX_TRACKED_SOURCES);
+    }
+}
