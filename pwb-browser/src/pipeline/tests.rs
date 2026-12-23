@@ -1237,6 +1237,28 @@ fn opening_the_feed_as_the_startup_target_subscribes() {
 }
 
 #[test]
+fn opening_the_chat_as_the_startup_target_subscribes() {
+    let mut h = harness();
+    assert!(!h.app.room.is_subscribed("garden"));
+    h.app.set_initial_url("chat.plain?room=garden");
+    assert!(
+        h.app.room.is_subscribed("garden"),
+        "a room opened at startup must be joined and request history"
+    );
+    assert!(
+        !h.app.room.is_subscribed("lobby"),
+        "the startup target's room query param, not the default, must be joined"
+    );
+
+    let mut h = harness();
+    h.app.set_initial_url("chat.plain");
+    assert!(
+        h.app.room.is_subscribed("lobby"),
+        "a bare chat page opened at startup must join the default room"
+    );
+}
+
+#[test]
 fn network_pages_cannot_claim_retheme_or_join() {
     let mut h = harness();
     let claim = format!(

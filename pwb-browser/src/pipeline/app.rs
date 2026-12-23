@@ -711,6 +711,19 @@ impl BrowserApp {
     /// shell around the already-resolved page. Called once by `main` after the
     /// app is built (the initial bundle is resolved before the window exists).
     pub fn set_initial_url(&mut self, url: &str) {
+        // A chat page opened directly as the startup target joins its room
+        // too: `navigate_to` joins on later visits, but the first page was
+        // resolved before this call, so without this the composer would refuse
+        // posts and history would never be fetched. A bare `chat.plain` uses
+        // the default room, the same one the browser joins at start. The
+        // version bump makes the next tick re-render with the joined room.
+        let room = room_of(url)
+            .or_else(|| is_chat_target(url).then(|| pwb_node::room::DEFAULT_ROOM.to_string()));
+        if let Some(room) = room {
+            if let Err(error) = self.room.join(&room) {
+                eprintln!("[Room] Cannot join {room}: {error}");
+            }
+        }
         // A feed opened directly as the startup target is a subscription too:
         // `navigate_to` subscribes on later visits, but the first page was
         // resolved before this call, so without this the composer would refuse
