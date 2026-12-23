@@ -118,7 +118,7 @@ cargo run -p pwb-node -- --connect "<link>" --room lobby
 
 See the layer READMEs above for usage; each links into the protocol and design docs.
 
-## Contributors
+## Important Contributors
 
 PlainWeb is built by the people on this list.
 1. **[plainprince](https://plainprince.github.io)**
@@ -129,6 +129,8 @@ PlainWeb is built by the people on this list.
 - stylesheet source-order fix
 4. **[shiwng](https://github.com/shiwng)**
 - SymbolTable tests for pwb-core: interning, roundtrip, truncated decode
+5. **[MadeBySaints](https://github.com/MadeBySaints)**
+- Security patches
 
 Want to be on it? Read [CONTRIBUTING.md](CONTRIBUTING.md) and open a PR — or
 run a seed and publish its join descriptor, as described at the top of this
