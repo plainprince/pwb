@@ -2387,6 +2387,25 @@ impl ApplicationHandler for BrowserApp {
                 }
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Back,
+                ..
+            } => {
+                // Mouse side buttons walk the active tab's history, like
+                // Alt+Left / Alt+Right. Only the press acts, so the matching
+                // release is ignored.
+                self.handle_chrome_action(ChromeAction::Back);
+                window.request_redraw();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Forward,
+                ..
+            } => {
+                self.handle_chrome_action(ChromeAction::Forward);
+                window.request_redraw();
+            }
+            WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
