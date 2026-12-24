@@ -133,6 +133,14 @@ fn test_timer_lifecycle() {
     // Negative delays clamp to zero.
     register_timer(104, -5.0, false);
     assert_eq!(pop_due_timers(), vec![(104, None)]);
+
+    // Huge, infinite, and NaN delays do not panic.
+    register_timer(105, f64::INFINITY, false);
+    register_timer(106, 1e300, false);
+    register_timer(107, f64::NAN, false);
+    assert!(pop_due_timers().contains(&(107, None)));
+    clear_timer(105);
+    clear_timer(106);
 }
 
 #[test]

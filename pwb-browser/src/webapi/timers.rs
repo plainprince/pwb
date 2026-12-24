@@ -13,10 +13,20 @@ struct TimerEntry {
     fire_at: Instant,
 }
 
+/// Largest accepted timer delay in milliseconds: browsers clamp to a signed
+/// 32-bit millisecond count (~24.8 days). Without a clamp, a page passing
+/// `Infinity` or a huge number saturates the `u64` cast and panics when the
+/// duration is added to `Instant::now()`.
+const MAX_TIMER_MS: f64 = 2_147_483_647.0;
+
 /// Register a timeout (`interval == false`) or interval. The JS callback lives
 /// in the `__pwb_timers` global registry; here we only track the deadline.
 pub fn register_timer(id: u64, ms: f64, interval: bool) {
-    let ms = ms.max(0.0);
+    let ms = if ms.is_nan() {
+        0.0
+    } else {
+        ms.clamp(0.0, MAX_TIMER_MS)
+    };
     let delay = Duration::from_millis(ms as u64);
     TIMERS.with(|t| {
         t.borrow_mut().insert(
