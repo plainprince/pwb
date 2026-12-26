@@ -149,7 +149,7 @@ a loopback test cluster.
 ### Closed 2026-10-21
 
 - **Onion cells bypassed all rate limiting.** Fixed: per-source-IP token bucket
-  (128 cells/s, 1024 burst, sized for a complete 48 KiB circuit) plus a global
+  (512 cells/s, 2048 burst, sized for four back-to-back 48 KiB messages) plus a global
   peel budget (4096/s, 8192 burst), checked before any X25519/ChaCha work. See
   `pwb-core/src/net/loops.rs`.
 - **Relay credit was minted for cells that were never relayed.** Fixed: a

@@ -242,7 +242,7 @@ cache of the exact cell ciphertext it recently accepted and drops duplicates
 for five minutes. Re-injecting a captured cell therefore cannot repeat a peel
 or a delivery; an attacker would need to re-encrypt it, which requires the
 relay's key. The cache holds 65,536 digests with oldest-first eviction, and is
-checked after the rate limits: a per-source-IP bucket (128 cells/s, 1024 burst)
+checked after the rate limits: a per-source-IP bucket (512 cells/s, 2048 burst)
 and a global peel budget (4096/s, 8192 burst) still run before any
 X25519/ChaCha work. Because a legitimate retransmission builds fresh cells,
 rejecting identical bytes does not drop normal traffic. A malicious relay or

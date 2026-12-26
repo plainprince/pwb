@@ -129,7 +129,7 @@ is exposed to the public internet:
 
 | Finding | Status | What changed |
 |---|---|---|
-| Unauthenticated onion cells bypassed every rate limit | **Fixed** | The receiver now applies a per-source-IP token bucket (128 cells/s, 1024 burst — enough for one maximum-size 48 KiB circuit, ~470 cells — with 4096 tracked sources) and a global peel budget (4096/s, 8192 burst) before spending an X25519 + ChaCha20-Poly1305 peel on a 512-byte cell. The global budget is checked first so spoofed sources cannot multiply the work. |
+| Unauthenticated onion cells bypassed every rate limit | **Fixed** | The receiver now applies a per-source-IP token bucket (512 cells/s, 2048 burst — enough for four back-to-back maximum-size 48 KiB messages, ~417 cells each — with 4096 tracked sources) and a global peel budget (4096/s, 8192 burst) before spending an X25519 + ChaCha20-Poly1305 peel on a 512-byte cell. The global budget is checked first so spoofed sources cannot multiply the work. |
 | Relay credit minted for cells that were never relayed | **Fixed** | `handle_onion_datagram` emits `RelayEvent` only after the peeled cell is queued for a resolved, non-self next hop. Exit delivery earns nothing, and a cell aimed at an unknown relay or at this node's own onion key mints nothing, so sealing cells to a public onion key is not a credit source. |
 | Unbounded queues | **Fixed** | The inbound queue (4096), outbound queue (4096), each application subscription (512), and onion-reply wait (1) are bounded; sends use `try_send` and drop on saturation. Relay, onion, and message fan-out prune closed subscribers. |
 | Peer table lost on restart | **Fixed** | `pwb_node::peers` snapshots the peer table to `peers.json` (atomic write) every minute and at shutdown, merges previously remembered peers, and re-dials the 32 most recent on startup in parallel. Failed probes are removed; offline addresses stay remembered for the next start. |
@@ -377,7 +377,7 @@ epoch stats), not a network operation.
 | `Drop` | Misleading | Comment says it stops the engine; it only drops a mutex guard, loops keep running |
 | `Transport` trait | Dead | Zero implementations |
 | Bootstrap/connect | Registration only | No handshake or reachability check |
-| Rate limiting | Fixed | The receiver drops authenticated messages above a per-peer token bucket (128 msg/s sustained, 256 burst, 4096 tracked peers) before bookkeeping or application delivery; the bucket map evicts its oldest entry instead of growing. Unauthenticated onion cells have their own per-source bucket (64/s, 128 burst) plus a global peel budget (4096/s, 8192 burst), so a spoofed-source flood cannot multiply X25519 peels. |
+| Rate limiting | Fixed | The receiver drops authenticated messages above a per-peer token bucket (128 msg/s sustained, 256 burst, 4096 tracked peers) before bookkeeping or application delivery; the bucket map evicts its oldest entry instead of growing. Unauthenticated onion cells have their own per-source bucket (512/s, 2048 burst) plus a global peel budget (4096/s, 8192 burst), so a spoofed-source flood cannot multiply X25519 peels. |
 | Peer persistence | Fixed | The live peer table is written atomically to `peers.json` under `--data` every 60 s and at shutdown; startup re-dials the 32 most recent remembered peers in parallel, keeps only those that answer a liveness probe, and retains offline addresses for the next attempt. |
 
 ### `pwb-core::onion` + `CellChannel`
