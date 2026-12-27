@@ -497,9 +497,11 @@ The system pages render correctly and are used by the **browser**. The node
 never mounts the handler, so no node serves them over the network. The handler
 supports only `SearchQuery`/`FetchArtifact`; `ClaimDomain`, `RegistrySync*`,
 `DomainQuery`, and the rest are handled by `DomainService` only. *(Fixed)* all
-seven native domains now render: `network.plain` shows the live address/peer
-and local-service state, and `help.plain` indexes the system domains with the
-namespace, hosting, and credit rules.
+ten native domains now render (`search.plain`, `devtools.plain`,
+`register.plain`, `gossip.plain`, `nodes.plain`, `network.plain`, `help.plain`,
+`shortcuts.plain`, `chat.plain`, `blog.plain`): `network.plain` shows the live
+address/peer and local-service state, and `help.plain` indexes the system
+domains with the namespace, hosting, and credit rules.
 
 ### `pwb-browser`
 
