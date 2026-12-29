@@ -2472,6 +2472,25 @@ mod tests {
         assert_eq!(cache.seen.len(), 2);
     }
 
+    #[test]
+    fn onion_replay_cache_eviction_keeps_the_newest_cells() {
+        let mut cache = OnionReplayCache::new(Duration::from_secs(60), 2);
+        let start = Instant::now();
+        let first = [1u8; CELL_SIZE];
+        let second = [2u8; CELL_SIZE];
+        let third = [3u8; CELL_SIZE];
+
+        assert!(cache.accept(&first, start));
+        assert!(cache.accept(&second, start + Duration::from_millis(1)));
+        assert!(cache.accept(&third, start + Duration::from_millis(2)));
+
+        // The oldest cell was evicted, so it is accepted again; that eviction
+        // in turn keeps the newest cell, which must still be rejected.
+        assert!(cache.accept(&first, start + Duration::from_millis(3)));
+        assert!(!cache.accept(&third, start + Duration::from_millis(4)));
+        assert!(!cache.accept(&first, start + Duration::from_millis(4)));
+    }
+
     /// Regression: a relay must refuse at once a cell that names a next hop it
     /// has never learned, without holding it or reporting relay work.
     #[test]
