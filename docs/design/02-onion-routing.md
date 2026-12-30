@@ -72,7 +72,7 @@ Proven by `test_intermediate_cannot_tell_if_next_hop_is_destination`:
 - One logical message is split into `PON1` cells (independent 512-byte onions) and reassembled at the exit with bounded state.
 - An inner `PON4` message carries `kind` (request/reply), a random request id, the originator's Ed25519 key, an optional return path, and the real payload length.
 - The inner message is padded to a fixed 4 KiB envelope, or to the 48 KiB maximum when it does not fit, so the cell count reveals only that coarse size class and never a bulk transfer's exact length. The signature covers the padding, which is discarded after verification.
-- The return path lists the relays back to the originator (entry first, ending at its own onion key) plus the entry hop's dial address; the originator derives it from the outbound path without the exit (the responder).
+- The return path lists the relays back to the originator (entry first, ending at a one-time X25519 return key registered with the entry relay) plus the entry hop's dial address; the originator derives it from the outbound path without the exit (the responder).
 - `NodeEngine::send_onion_request` registers the request id, retransmits across the timeout (UDP may drop any fragment), and resolves the correlated `OnionKind::Reply`; `send_onion_reply` answers a delivered `OnionRequest`.
 - The exit only ever sees its previous relay: it sends the reply there, and each relay re-originates it toward the originator.
 - `pwb-node --private-search` uses a three-relay circuit for `search.plain`, and the node answers onion-delivered `SearchQuery`/`FetchArtifact` requests.
