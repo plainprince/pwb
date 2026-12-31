@@ -206,9 +206,12 @@ impl SystemUrl {
 
 /// Check if a domain name falls under the reserved `.plain` system TLD (or is
 /// a reserved no-TLD system name such as `devtools`).
+///
+/// A trailing `/path` or `?query` is ignored, so a full URL target such as
+/// `search.plain?q=x` or `search.plain/docs` is still reported as reserved.
 pub fn is_reserved_system_domain(domain: &str) -> bool {
     let clean = domain.trim().to_lowercase();
-    let domain_part = clean.split('?').next().unwrap_or(&clean);
+    let domain_part = clean.split(['/', '?']).next().unwrap_or(&clean);
     domain_part.ends_with(".plain") || RESERVED_SYSTEM_DOMAINS.contains(&domain_part)
 }
 
@@ -346,9 +349,13 @@ mod tests {
         assert!(is_reserved_system_domain("malicious.plain"));
         assert!(is_reserved_system_domain("hacked.plain"));
         assert!(is_reserved_system_domain("search.plain?q=untrackable"));
+        assert!(is_reserved_system_domain("search.plain/docs"));
+        assert!(is_reserved_system_domain("search.plain/?q=x"));
         assert!(is_reserved_system_domain("devtools"));
+        assert!(is_reserved_system_domain("devtools/x"));
         assert!(!is_reserved_system_domain("welcome.pwb"));
         assert!(!is_reserved_system_domain("mysite.pwb"));
+        assert!(!is_reserved_system_domain("site.non/plain"));
     }
 
     #[test]
